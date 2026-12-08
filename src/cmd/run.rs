@@ -21,10 +21,16 @@ pub fn run(args: &RunArgs) -> Result<()> {
         None => std::env::current_dir()?,
     };
 
+    // Reuse ask's validation before connecting to or changing the browser.
+    let images = super::ask::check_images(&args.images)?;
     let tool_specs = tools::builtin_specs();
 
     let opts = channel_opts_from_args(args);
     let mut channel = Channel::connect(&opts)?;
+    if !images.is_empty() {
+        eprintln!("[run] attaching {} image(s) to the initial task", images.len());
+        channel.attach_images(images);
+    }
 
     // Run the agent loop; the inner fn owns `channel` and always closes it.
     // auto_approve = !args.approve  (approve flag requests interactive confirmation)
@@ -59,7 +65,12 @@ pub(crate) fn agent_loop(
 ) -> Result<String> {
     // Seed the conversation: the system prompt teaches ChatGPT the tool protocol.
     let seed = protocol::system_prompt(tool_specs, task);
-    let mut reply_text = channel.send(&seed)?;
+    // The channel retains images for the initial logical send, including its
+    // existing retry handling. Clear them before priming or any tool result,
+    // even if the seed send fails. Text-only turns can use clipboard again.
+    let first_reply = channel.send(&seed);
+    channel.attach_images(Vec::new());
+    let mut reply_text = first_reply?;
 
     // Fallback priming. This used to fire on essentially every run, and the
     // diagnosis was "grounded web models refuse to *invent* a tool call on turn
@@ -144,5 +155,53 @@ fn channel_opts_from_args(args: &RunArgs) -> ChannelOptions {
         busy_fail: args.channel.busy == crate::cli::BusyPolicy::Fail,
         receipt: None,
         ignore_cooldown: false,
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::cli::{Cli, Command};
+    use clap::Parser;
+
+    fn parse_run(argv: &[&str]) -> RunArgs {
+        match Cli::try_parse_from(argv.iter().copied()).unwrap().command {
+            Command::Run(args) => args,
+            _ => panic!("expected run command"),
+        }
+    }
+
+    #[test]
+    fn run_without_images_is_unchanged() {
+        let args = parse_run(&["chatgpt-use", "run", "inspect project"]);
+        assert!(args.images.is_empty());
+        assert_eq!(args.task, "inspect project");
+    }
+
+    #[test]
+    fn run_accepts_multiple_images_and_existing_options() {
+        let args = parse_run(&[
+            "chatgpt-use", "run", "--model", "high", "--approve", "--image",
+            "before.png", "--image", "after.webp", "fix layout",
+        ]);
+        assert_eq!(args.images, vec!["before.png".to_string(), "after.webp".to_string()]);
+        assert_eq!(args.task, "fix layout");
+        assert_eq!(args.channel.model.as_deref(), Some("high"));
+        assert!(args.approve);
+    }
+
+    #[test]
+    fn invalid_image_is_rejected_before_browser_connection() {
+        let args = parse_run(&[
+            "chatgpt-use", "run", "--image", "not-an-image.txt", "inspect project",
+        ]);
+        assert!(run(&args).unwrap_err().to_string().contains("not a supported image"));
+    }
+
+    #[test]
+    fn too_many_images_are_rejected_before_browser_connection() {
+        let mut args = parse_run(&["chatgpt-use", "run", "inspect project"]);
+        args.images = vec!["shot.png".to_string(); 11];
+        assert!(run(&args).unwrap_err().to_string().contains("at most 10 images"));
     }
 }

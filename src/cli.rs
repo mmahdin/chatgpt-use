@@ -273,6 +273,10 @@ pub struct ReviewArgs {
 pub struct RunArgs {
     /// The task for ChatGPT to accomplish by calling local tools.
     pub task: String,
+    /// Images attached to the initial task message only (repeatable, max 10).
+    /// PNG, JPG, JPEG, GIF, WEBP; relative to the invoking directory, not --cwd.
+    #[arg(long = "image")]
+    pub images: Vec<String>,
     /// Working directory the tools operate in (default: current dir).
     #[arg(long)]
     pub cwd: Option<String>,
