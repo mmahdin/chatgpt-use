@@ -10,8 +10,18 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     about = "Drive your ChatGPT web subscription as a coding-agent backend (no API key)."
 )]
 pub struct Cli {
+    /// Text transport: auto (Wayland for ask/run), clipboard, or chunked.
+    #[arg(long, global = true, value_enum, default_value_t = PasteMode::Auto)]
+    pub paste_mode: PasteMode,
     #[command(subcommand)]
     pub command: Command,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PasteMode {
+    Auto,
+    Clipboard,
+    Chunked,
 }
 
 #[derive(Subcommand, Debug)]

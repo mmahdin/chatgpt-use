@@ -27,6 +27,12 @@ use cli::{Cli, Command};
 fn main() {
     // clap has already handled --help / --version (they exit inside parse).
     let cli = Cli::parse();
+    let paste_mode = match (&cli.command, cli.paste_mode) {
+        (Command::Ask(_) | Command::Run(_), mode) => mode,
+        (_, cli::PasteMode::Auto) => cli::PasteMode::Chunked,
+        (_, mode) => mode,
+    };
+    channel::set_paste_mode(paste_mode);
     if let Command::Upgrade(args) = &cli.command {
         std::process::exit(cmd::upgrade::run(args));
     }
