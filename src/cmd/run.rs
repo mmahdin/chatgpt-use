@@ -15,6 +15,9 @@ use crate::tools;
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 
+#[path = "visual_tools.rs"]
+mod visual_tools;
+
 pub fn run(args: &RunArgs) -> Result<()> {
     let cwd: PathBuf = match &args.cwd {
         Some(dir) => PathBuf::from(dir),
@@ -23,7 +26,9 @@ pub fn run(args: &RunArgs) -> Result<()> {
 
     // Reuse ask's validation before connecting to or changing the browser.
     let images = super::ask::check_images(&args.images)?;
-    let tool_specs = tools::builtin_specs();
+    let mut tool_specs = tools::builtin_specs();
+    // Only native run advertises visual observations. Review/MCP remain unchanged.
+    tool_specs.extend(visual_tools::specs());
 
     let opts = channel_opts_from_args(args);
     let mut channel = Channel::connect(&opts)?;
@@ -119,11 +124,16 @@ pub(crate) fn agent_loop(
                     eprintln!("[step {step}] tool: {}", call.name);
                 }
 
+                let mut attachments = Vec::new();
                 let results: Vec<_> = calls
                     .iter()
                     .map(|call| {
                         if tool_specs.iter().any(|t| t.name == call.name) {
-                            tools::execute(call, cwd, auto_approve, permission_mode)
+                            if visual_tools::is_visual(&call.name) {
+                                visual_tools::execute(call, cwd, auto_approve, &mut attachments)
+                            } else {
+                                tools::execute(call, cwd, auto_approve, permission_mode)
+                            }
                         } else {
                             crate::protocol::ToolResult {
                                 id: call.id.clone(),
@@ -136,9 +146,16 @@ pub(crate) fn agent_loop(
 
                 // Feed observations back to ChatGPT and get the next reply.
                 let observation = protocol::render_results(&results);
-                reply_text = channel
-                    .send(&observation)
-                    .map_err(|e| anyhow!("channel send error at step {step}: {e:#}"))?;
+                // Keep staged images alive until the logical send finishes. Clear
+                // channel image state on both success and failure; text-only turns
+                // resume the normal clipboard transport.
+                if !attachments.is_empty() {
+                    eprintln!("[step {step}] attaching {} visual observation(s)", attachments.len());
+                    channel.attach_images(attachments.iter().map(|a| a.upload_path()).collect());
+                }
+                let sent = channel.send(&observation);
+                channel.attach_images(Vec::new());
+                reply_text = sent.map_err(|e| anyhow!("channel send error at step {step}: {e:#}"))?;
             }
         }
     }
