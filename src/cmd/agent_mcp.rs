@@ -595,6 +595,7 @@ fn channel_options(c: &ChannelArgs) -> ChannelOptions {
         project: c.project.clone(),
         timeout_secs: c.timeout,
         model: c.model.clone(),
+        effort: c.effort.clone(),
         // A tool call must not hang behind another process's run.
         busy_fail: true,
         receipt: None,
@@ -820,6 +821,7 @@ mod tests {
             project: String::new(),
             timeout: 30,
             model: None,
+            effort: None,
             busy: BusyPolicy::Wait,
         }
     }

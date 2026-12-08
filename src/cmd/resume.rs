@@ -83,6 +83,7 @@ pub(crate) fn resume(
         project: String::new(),
         timeout_secs: args.channel.timeout,
         model: None,
+        effort: None,
         busy_fail: args.channel.busy == crate::cli::BusyPolicy::Fail,
         receipt: None,
         ignore_cooldown: false,

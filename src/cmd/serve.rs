@@ -662,6 +662,7 @@ pub fn run(args: &ServeArgs) -> Result<()> {
         project: args.channel.project.clone(),
         timeout_secs: args.channel.timeout,
         model: args.channel.model.clone(),
+        effort: args.channel.effort.clone(),
         busy_fail: args.channel.busy == crate::cli::BusyPolicy::Fail,
         receipt: None,
         ignore_cooldown: false,

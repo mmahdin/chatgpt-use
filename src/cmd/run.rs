@@ -169,6 +169,7 @@ fn channel_opts_from_args(args: &RunArgs) -> ChannelOptions {
         project: args.channel.project.clone(),
         timeout_secs: args.channel.timeout,
         model: args.channel.model.clone(),
+        effort: args.channel.effort.clone(),
         busy_fail: args.channel.busy == crate::cli::BusyPolicy::Fail,
         receipt: None,
         ignore_cooldown: false,
@@ -205,6 +206,15 @@ mod image_tests {
         assert_eq!(args.task, "fix layout");
         assert_eq!(args.channel.model.as_deref(), Some("high"));
         assert!(args.approve);
+    }
+
+    #[test]
+    fn run_accepts_family_and_effort_together() {
+        let args = parse_run(&["chatgpt-use", "run", "--model", "GPT-6.2", "--effort", "high", "inspect project"]);
+        assert_eq!(args.channel.model.as_deref(), Some("GPT-6.2"));
+        assert_eq!(args.channel.effort.as_deref(), Some("high"));
+        let opts = channel_opts_from_args(&args);
+        assert_eq!(opts.effort.as_deref(), Some("high"));
     }
 
     #[test]

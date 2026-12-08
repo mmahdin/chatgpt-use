@@ -193,13 +193,15 @@ pub struct ChannelArgs {
     /// Total wall-clock budget per model turn, in seconds.
     #[arg(long, default_value_t = 300)]
     pub timeout: u64,
-    /// Select the composer "Intelligence" level: instant | medium | high |
-    /// "extra high" | pro (or a raw menu label). GPT-5.5 Pro can only be reached
-    /// here (it has no Apps/MCP). `current` leaves the picker alone and uses
-    /// the account's current model. Default: the account's current level
-    /// (`work` defaults to instant).
+    /// Model family (e.g. Latest, GPT-6.2, GPT-6, GPT-5.6, Pro), or a
+    /// legacy effort name (instant, medium, high, extra-high). `current`
+    /// leaves the family unchanged. Use --effort to choose both axes.
     #[arg(long)]
     pub model: Option<String>,
+    /// Thinking effort, independently of the model family. Only select a
+    /// level offered by the visible composer. Default: keep current effort.
+    #[arg(long, value_parser = ["instant", "medium", "high", "extra-high", "extra high"])]
+    pub effort: Option<String>,
     /// When another run is using the ChatGPT window: wait for it, or fail at
     /// once (error kind "busy") without touching the browser.
     #[arg(long, value_enum, default_value_t = BusyPolicy::Wait)]

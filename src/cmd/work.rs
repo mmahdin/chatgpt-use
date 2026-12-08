@@ -39,7 +39,7 @@ pub fn run(args: &WorkArgs) -> Result<()> {
         .channel
         .model
         .clone()
-        .or_else(|| Some("instant".to_string()));
+        .or_else(|| args.channel.effort.is_none().then(|| "instant".to_string()));
 
     // Building/testing can take minutes; give it plenty of room.
     let timeout_secs = args.channel.timeout.max(1200);
@@ -50,6 +50,7 @@ pub fn run(args: &WorkArgs) -> Result<()> {
         project: args.channel.project.clone(),
         timeout_secs,
         model,
+        effort: args.channel.effort.clone(),
         busy_fail: args.channel.busy == crate::cli::BusyPolicy::Fail,
         receipt: None,
         ignore_cooldown: false,

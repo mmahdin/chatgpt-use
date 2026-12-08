@@ -84,6 +84,7 @@ pub(crate) fn cancel(args: &CancelArgs) -> Value {
         project: String::new(),
         timeout_secs: args.channel.timeout,
         model: None,
+        effort: None,
         busy_fail: args.channel.busy == crate::cli::BusyPolicy::Fail,
         receipt: None,
         // Stopping a reply that is still generating is worth one page load

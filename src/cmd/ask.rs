@@ -205,6 +205,7 @@ pub fn execute(input: &AskInput, mut opts: ChannelOptions) -> Value {
             "images": input.images.len(),
             "context_chars": input.context.as_ref().map(|s| s.len()),
             "model": opts.model,
+            "effort": opts.effort,
             "status": envelope["status"],
         }),
     );
@@ -530,6 +531,7 @@ fn run_delegation_mode(args: &AskArgs, opts: ChannelOptions, stdin: Option<&str>
             "goal": packet.goal,
             "verdict": format!("{:?}", packet.verdict),
             "model": args.channel.model,
+            "effort": args.channel.effort,
         }),
     );
 
@@ -603,6 +605,7 @@ fn channel_opts_from_args(args: &AskArgs) -> ChannelOptions {
         project: args.channel.project.clone(),
         timeout_secs: args.channel.timeout,
         model: args.channel.model.clone(),
+        effort: args.channel.effort.clone(),
         busy_fail: args.channel.busy == crate::cli::BusyPolicy::Fail,
         receipt: None,
         ignore_cooldown: false,
@@ -633,6 +636,7 @@ mod tests {
             project: String::new(),
             timeout_secs: 5,
             model: None,
+            effort: None,
             busy_fail: true,
             receipt: None,
             ignore_cooldown: false,

@@ -1146,15 +1146,16 @@ fn level_index(want: &str) -> Option<usize> {
 /// Pro/Business accounts get all five positions (`aria-valuemax` 4). Plus
 /// accounts get three, labelled Instant / Medium / High (#18) — the same
 /// names as the first three of `LEVEL_ORDER`, so the index carries over
-/// unchanged; "extra high" and "pro" are simply not offered there. Any other
-/// shape is refused rather than guessed.
+/// unchanged. Four-position menus expose Extra High but not Pro. New
+/// four-position menus must also report the requested label before submission.
 fn slider_target(idx: usize, max: i64) -> Result<i64> {
     let positions = match max {
         4 => LEVEL_ORDER.len(),
+        3 => 4, // Instant / Medium / High / Extra High, without Pro.
         2 => 3,
         _ => bail!(
             "the thinking-effort slider now has {} positions but this build \
-             knows 5 (Pro: {}) or 3 (Plus: instant, medium, high) — refusing to \
+             knows 5 ({}), 4, or 3 (instant, medium, high) — refusing to \
              guess which is which",
             max + 1,
             LEVEL_ORDER.join(", ")
@@ -1170,6 +1171,73 @@ fn slider_target(idx: usize, max: i64) -> Result<i64> {
         );
     }
     Ok(idx as i64)
+}
+
+/// Parse an actual effort label or a combined family/effort label, such as
+/// "High, 3 of 4." or "6.2\nHigh". Do not accept arbitrary suffix matches.
+fn observed_level(label: &str) -> Option<usize> {
+    let label = label.split(',').next().unwrap_or(label).trim();
+    let label = label.trim_end_matches(['>', '›', '»']).trim();
+    if let Some(idx) = level_index(label) {
+        return Some(idx);
+    }
+    let (family, effort) = label.split_once(char::is_whitespace)?;
+    if ["latest", "6.2", "6", "5.6", "gpt-6.2", "gpt-6", "gpt-5.6"]
+        .iter()
+        .any(|known| family.eq_ignore_ascii_case(known))
+    {
+        return level_index(effort).filter(|&idx| idx < 4);
+    }
+    None
+}
+
+/// Separate family and effort, preserving the old --model high spelling.
+/// A legacy --model pro is resolved from the actual picker, since Pro moved
+/// from the fifth slider position into the family menu on newer accounts.
+fn model_request<'a>(model: Option<&'a str>, effort: Option<&str>)
+    -> Result<(Option<&'a str>, Option<usize>)>
+{
+    let model = model.filter(|m| !keeps_current_model(m));
+    let explicit = effort.map(|e| level_index(e)
+        .filter(|&i| i < 4)
+        .ok_or_else(|| anyhow!("unknown thinking effort {e:?}"))).transpose()?;
+    if let Some(m) = model {
+        if let Some(idx) = level_index(m) {
+            if idx != 4 {
+                if explicit.is_some() {
+                    bail!("--model {m} is a legacy effort; use a model family with --effort instead");
+                }
+                return Ok((None, Some(idx)));
+            }
+            if explicit.is_some() {
+                bail!("Pro is a separate model, not a configurable thinking effort");
+            }
+        }
+    }
+    Ok((model, explicit))
+}
+
+/// Match a family exactly, not by substring: GPT-6 must not select GPT-6.2.
+fn family_radio<'a>(st: &'a serde_json::Value, want: &str) -> Result<&'a serde_json::Value> {
+    let radios = st.get("radios").and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("model family menu not found"))?;
+    let hits: Vec<_> = radios.iter().filter(|r| {
+        r.get("label").or_else(|| r.get("text")).and_then(|v| v.as_str())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(want.trim()))
+    }).collect();
+    if hits.len() != 1 {
+        let names = radios.iter().filter_map(|r| r.get("label").or_else(|| r.get("text")).and_then(|v| v.as_str())).collect::<Vec<_>>();
+        bail!("model family {want:?} not uniquely offered (available labels: {})", names.join(", "));
+    }
+    let hit = hits[0];
+    if hit.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
+        bail!("model family {want:?} is disabled on this account");
+    }
+    Ok(hit)
+}
+
+fn radio_selected(radio: &serde_json::Value) -> bool {
+    radio.get("checked").and_then(|v| v.as_bool()) == Some(true)
 }
 
 // JS: start a fresh chat WITHOUT reloading the page.
@@ -1277,27 +1345,29 @@ const JS_FIND_PICKER: &str = concat!(
   const form = composer && composer.closest('form');
   const REASONING = 'button[aria-haspopup="menu"][data-composer-navigation-target="reasoning"], ' +
     'button[aria-haspopup="menu"][data-selected-reasoning-effort]';
-  for (const [via, sel, scoped] of [
+  for (const [via, sel] of [
     ['testid', 'button[data-testid="model-switcher-dropdown-button"][aria-haspopup="menu"]', false],
     ['trigger', 'button[data-codex-intelligence-trigger="true"][aria-haspopup="menu"]', false],
     ['reasoning', REASONING, true],
     ['tone', 'button[aria-haspopup="menu"][data-tone="neutral"]', false],
   ]) {
-    if (scoped && form) {
+    if (form) {
       const inForm = [...form.querySelectorAll(sel)].filter(live);
       if (inForm.length === 1) return at(inForm[0], via);
+      continue;
     }
-    const hits = [...document.querySelectorAll(sel)].filter(scoped ? live : visible);
+    const hits = [...document.querySelectorAll(sel)].filter(live);
     if (hits.length === 1) return at(hits[0], via);
   }
-  const plus = document.querySelector('[data-testid="composer-plus-btn"]');
+  const plus = (form || document).querySelector('[data-testid="composer-plus-btn"]');
   if (!plus) {
     const menus = form ? [...form.querySelectorAll('button[aria-haspopup="menu"]')].filter(live).length : 0;
     return JSON.stringify({ok: false, error: 'composer toolbar not found (no known picker markup; ' +
       (form ? menus + ' menu button(s) in the composer form' : 'no composer form') + ')'});
   }
   const rowTop = plus.getBoundingClientRect().top;
-  const hits = [...document.querySelectorAll('button[aria-haspopup="menu"]')].filter(b => {
+  const hits = [...(form || document).querySelectorAll('button[aria-haspopup="menu"]')].filter(b => {
+    if (!live(b)) return false;
     if (b.getAttribute('data-testid') === 'composer-plus-btn') return false;
     const r = b.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && Math.abs(r.top - rowTop) < 6;
@@ -1462,23 +1532,38 @@ fn upload_step(state: &serde_json::Value, want: u64) -> UploadStep {
 const JS_PICKER_MENU: &str = r#"(() => {
   const EFFORT = '[data-model-reasoning-effort-slider], [data-model-picker-power-slider], [data-reasoning-slider]';
   const SLIDER = '[data-model-reasoning-effort-slider] [role="slider"], [data-model-picker-power-slider] [role="slider"], [data-reasoning-slider] [role="slider"]';
-  const active = (e) => !e.closest('[inert], [hidden], [data-active="false"]');
-  const first = (root, sel) => [...root.querySelectorAll(sel)].find(active) || null;
-  let menu = null;
-  for (const sel of [
-    '[data-testid="composer-intelligence-picker-content"]',
-    '[role="menu"]:has([role="menuitemradio"], ' + EFFORT + ')',
-    '[role="group"]:has([role="menuitemradio"], ' + EFFORT + ')',
-    '[role="menu"]',
-  ]) {
-    menu = first(document, sel);
-    if (menu) break;
-  }
-  const sl = (menu && (first(menu, SLIDER) || first(menu, '[role="slider"]')))
-    || first(document, SLIDER) || first(document, '[role="slider"]');
+  const active = e => !e.closest('[inert], [hidden], [data-active="false"]');
+  const visible = e => {
+    if (!active(e) || e.closest('[aria-hidden="true"]')) return false;
+    const r = e.getBoundingClientRect();
+    const style = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+  };
+  const first = (root, sel) => root && [...root.querySelectorAll(sel)].find(active) || null;
+  const ROOT = '[data-testid="composer-intelligence-picker-content"], [role="menu"], [role="group"]';
+  const labelOf = e => (e.innerText || e.textContent || '').trim().split(/\n/)[0].trim();
+  const isFamily = e => /^(latest|pro|gpt-[0-9]+(?:\.[0-9]+)*)$/i.test(labelOf(e));
+  // Project ordering also exposes menuitemradio, even while the composer
+  // picker is open. Do not treat arbitrary page radios/menus as this picker.
+  const options = [...document.querySelectorAll('[role="menuitemradio"]')]
+    .filter(e => visible(e) && isFamily(e) && e.closest(ROOT));
+  const familyRoots = [...new Set(options.map(e => e.closest(ROOT)))];
+  const familyRoot = familyRoots.length === 1 ? familyRoots[0] : null;
+  const pickerRadios = familyRoot ? options.filter(e => e.closest(ROOT) === familyRoot) : [];
+  for (const e of document.querySelectorAll('[data-cgu-family-option]')) e.removeAttribute('data-cgu-family-option');
+  for (const e of pickerRadios) e.setAttribute('data-cgu-family-option', '1');
+  // The family menu may be a separate portal. Find effort controls independently,
+  // and never fall back to a generic menu or a generic page-wide slider.
+  const roots = [...document.querySelectorAll(ROOT)].filter(e => active(e) && !e.closest('[aria-hidden="true"]'));
+  const known = roots.filter(e => e.matches('[data-testid="composer-intelligence-picker-content"]') &&
+    (visible(e) || [...e.querySelectorAll(EFFORT)].some(visible) || pickerRadios.some(r => e.contains(r))));
+  const effortRoots = roots.filter(e => [...e.querySelectorAll(EFFORT)].some(row =>
+    visible(row) && row.closest(ROOT) === e));
+  const menu = known.length === 1 ? known[0] : effortRoots.length === 1 ? effortRoots[0] : null;
+  const sl = menu && (first(menu, SLIDER) || first(menu, '[role="slider"]'));
   let slider = null;
   if (sl) {
-    const row = first(menu || document, '[data-reasoning-slider]');
+    const row = first(menu, '[data-reasoning-slider]');
     const r = (row || sl).getBoundingClientRect();
     slider = {now: Number(sl.getAttribute('aria-valuenow')),
               min: Number(sl.getAttribute('aria-valuemin')),
@@ -1487,15 +1572,35 @@ const JS_PICKER_MENU: &str = r#"(() => {
               thumbX: Math.round(r.left + r.width / 2),
               thumbY: Math.round(r.top + r.height / 2)};
   }
-  const shown = [...document.querySelectorAll('[role="menuitem"]')]
-    .find(e => active(e) && e.getAttribute('aria-label') === 'Select model')
-    || (menu && first(menu, '[role="status"]'));
-  const radios = [...document.querySelectorAll('[role="menuitemradio"]')].filter(active).map(e => ({
+  const shown = menu && ([...menu.querySelectorAll('[role="menuitem"]')]
+    .find(e => visible(e) && e.getAttribute('aria-label') === 'Select model')
+    || first(menu, '[role="status"]'));
+  // In the two-stage picker the current effort row opens the model-family menu.
+  // Use its semantic marker first, with a tightly scoped exact-label fallback.
+  const opener = menu && [...menu.querySelectorAll('[role="menuitem"], button, [role="button"]')]
+    .filter(e => visible(e) && !e.matches('[data-reasoning-slider]') && !e.closest('[data-reasoning-slider]'));
+  const marked = opener && opener.filter(e => e.getAttribute('aria-label') === 'Select model');
+  const submenu = opener && opener.filter(e => e.getAttribute('aria-haspopup') === 'menu');
+  const labelled = opener && opener.filter(e => /^(instant|medium|high|extra[ -]?high|pro)\s*[›»>]?$/i.test((e.innerText || e.textContent || '').trim()));
+  const candidates = marked && marked.length ? marked : submenu && submenu.length ? submenu : labelled || [];
+  const leaves = candidates.filter(e => !candidates.some(other => other !== e && e.contains(other)));
+  const target = leaves.length === 1 ? leaves[0] : null;
+  let familyTrigger = null;
+  if (target) {
+    const r = target.getBoundingClientRect();
+    familyTrigger = {x:Math.round(r.left+r.width/2), y:Math.round(r.top+r.height/2)};
+  }
+  const radios = pickerRadios.map(e => ({
     text: (e.textContent || '').trim(),
-    checked: e.getAttribute('aria-checked') === 'true'
+    label: labelOf(e),
+    checked: e.getAttribute('aria-checked') === 'true' || e.getAttribute('data-state') === 'checked',
+    disabled: e.matches(':disabled,[aria-disabled="true"],[data-disabled]')
   }));
-  return JSON.stringify({open: !!menu, slider, radios,
-                         level: shown ? (shown.textContent || '').trim() : ''});
+  const labels = [sl && sl.getAttribute('aria-valuetext'),
+    shown && (shown.innerText || shown.textContent || '').trim(),
+    target && (target.innerText || target.textContent || '').trim()].filter(Boolean);
+  const level = labels.find(s => /^(instant|medium|high|extra[ -]?high|pro)(?:\s*[›»>]|,|$)/i.test(s)) || labels[0] || '';
+  return JSON.stringify({open: !!menu || radios.length > 0, slider, radios, level, familyTrigger});
 })()"#;
 
 /// JS: click the model-family radio whose text matches exactly. Unlike the
@@ -1505,14 +1610,15 @@ fn js_click_radio(text: &str) -> String {
     format!(
         r#"(() => {{
   const target = {t};
-  for (const el of document.querySelectorAll('[role="menuitemradio"]')) {{
-    if (el.closest('[inert], [hidden], [data-active="false"]')) continue;
-    if ((el.textContent || '').trim() === target) {{
-      el.click();
-      return JSON.stringify({{ok: true}});
-    }}
-  }}
-  return JSON.stringify({{ok: false}});
+  const hits = [...document.querySelectorAll('[role="menuitemradio"][data-cgu-family-option="1"]')].filter(el =>
+    el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0 &&
+    getComputedStyle(el).visibility !== 'hidden' &&
+    !el.closest('[inert], [hidden], [aria-hidden="true"], [data-active="false"]') &&
+    !el.matches(':disabled,[aria-disabled="true"],[data-disabled]') &&
+    (el.textContent || '').trim() === target);
+  if (hits.length !== 1) return JSON.stringify({{ok: false}});
+  hits[0].click();
+  return JSON.stringify({{ok: true}});
 }})()"#
     )
 }
@@ -1571,6 +1677,8 @@ pub struct ChannelOptions {
     /// Browser-channel model to select: pro | thinking | instant | <raw label>.
     /// None → use the account default. (Pro is reachable only via the browser.)
     pub model: Option<String>,
+    /// Independent thinking-effort selection.
+    pub effort: Option<String>,
     /// Fail with `ErrorKind::Busy` instead of queueing behind another run.
     pub busy_fail: bool,
     /// Receipt to update as the turn progresses (`ask --request-id`).
@@ -1896,17 +2004,15 @@ impl Channel {
         // looks like a model that "won't use its tools". Only ever set when the
         // caller named a model, so erring here refuses exactly the request we
         // cannot honour.
-        if let Some(ref model) = opts.model.as_ref().filter(|m| !keeps_current_model(m)) {
-            let model_deadline = Instant::now() + Duration::from_secs(timeout_secs.min(30));
-            chan.select_model(model, model_deadline).with_context(|| {
-                format!(
-                    "could not select model {model:?} — refusing to run on the account \
-                     default instead. ChatGPT relabelled the composer picker from \
-                     Intelligence levels (instant/high/pro) to model names \
-                     (e.g. \"5.6 SolLight\"), so the selector needs updating; rerun \
-                     with --model current to accept whatever the account is set to"
-                )
-            })?;
+        let requested_model = opts.model.as_deref().filter(|m| !keeps_current_model(m));
+        if requested_model.is_some() || opts.effort.is_some() {
+            let model_deadline = Instant::now() + Duration::from_secs(timeout_secs.min(45));
+            chan.select_model(requested_model, opts.effort.as_deref(), model_deadline)
+                .with_context(|| format!(
+                    "could not select model {:?}, effort {:?} — refusing to submit on an \
+                     unverified selection; omit --model/--effort to accept the current setting",
+                    opts.model, opts.effort
+                ))?;
         }
 
         Ok(chan)
@@ -2595,6 +2701,7 @@ impl Channel {
             project: String::new(),
             timeout_secs: opts.timeout_secs,
             model: None,
+            effort: None,
             busy_fail: opts.busy_fail,
             receipt: None,
             ignore_cooldown: opts.ignore_cooldown,
@@ -3414,18 +3521,68 @@ impl Channel {
     ///
     /// Two clicks must be REAL input events, not `element.click()`: opening the
     /// picker, and focusing the slider thumb. JS clicks are ignored by both.
-    fn select_model(&self, model: &str, deadline: Instant) -> Result<()> {
-        let remaining = || {
-            deadline
-                .checked_duration_since(Instant::now())
-                .unwrap_or(Duration::from_secs(2))
-                .as_secs_f64()
-                .max(2.0)
-        };
+    fn select_model(&self, model: Option<&str>, effort: Option<&str>, deadline: Instant) -> Result<()> {
+        let (family, idx) = model_request(model, effort)?;
+        let remaining = || deadline.saturating_duration_since(Instant::now()).as_secs_f64().max(0.1);
+        let outcome = (|| -> Result<()> {
+            let mut st = self.open_model_picker(deadline, &remaining)?;
+            // Legacy Pro used to be the fifth slider stop; newer menus expose
+            // it as a family. Only use the old stop on a known five-stop UI.
+            if family.is_some_and(|m| m.eq_ignore_ascii_case("pro")) &&
+                st.pointer("/slider/max").and_then(|v| v.as_i64()) == Some(4) &&
+                !st.get("radios").and_then(|v| v.as_array()).is_some_and(|rs| rs.iter().any(|r| r.get("label").and_then(|v| v.as_str()) == Some("Pro"))) {
+                return self.set_level(&st, 4, &remaining);
+            }
+            if let Some(family) = family {
+                st = self.open_family_menu(st, deadline, &remaining)?;
+                self.set_model_family(&st, family, &remaining)?;
+                self.close_model_menu(&remaining);
+                st = self.open_model_picker(deadline, &remaining)?;
+                let selected = self.open_family_menu(st, deadline, &remaining)?;
+                if !radio_selected(family_radio(&selected, family)?) {
+                    bail!("model family {family:?} was not checked after selection");
+                }
+                eprintln!("model family: {family} (verified)");
+                if idx.is_some() {
+                    self.close_model_menu(&remaining);
+                    st = self.open_model_picker(deadline, &remaining)?;
+                } else {
+                    return Ok(());
+                }
+            }
+            if let Some(idx) = idx {
+                self.set_level(&st, idx, &remaining)?;
+                if let Some(family) = family {
+                    // Changing effort must not silently switch to another family.
+                    let after = ab_eval(&self.ab, JS_PICKER_MENU, &self.session, remaining())?;
+                    let checked = self.open_family_menu(after, deadline, &remaining)?;
+                    if !radio_selected(family_radio(&checked, family)?) {
+                        bail!("model family {family:?} changed while setting effort");
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.close_model_menu(&remaining);
+        outcome
+    }
 
-        let want = model.trim().to_lowercase();
-        let want_level = level_index(&want);
+    fn close_model_menu(&self, remaining: &dyn Fn() -> f64) {
+        // Escape from a nested family menu, then its parent if still open.
+        for _ in 0..2 {
+            let open = ab_eval(&self.ab, JS_PICKER_MENU, &self.session, remaining())
+                .ok().and_then(|v| v.get("open").and_then(|v| v.as_bool())).unwrap_or(false);
+            if !open { break; }
+            let _ = ab_cmd(&self.ab, &["press", "Escape"], &self.session, remaining());
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
 
+    fn open_model_picker(&self, deadline: Instant, remaining: &dyn Fn() -> f64) -> Result<serde_json::Value> {
+        let current = ab_eval(&self.ab, JS_PICKER_MENU, &self.session, remaining())?;
+        if current.get("open").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(current);
+        }
         // 1. Locate the picker structurally and open it with a real click.
         //    The composer toolbar can render well after the editor (seen on a
         //    project landing page, issue #18), so keep looking for ~12s.
@@ -3453,9 +3610,14 @@ impl Channel {
         };
         ab_cmd(&self.ab, &["click", &px.to_string(), &py.to_string()], &self.session, remaining())
             .context("opening the composer model picker")?;
-        std::thread::sleep(Duration::from_millis(500));
-
-        let st = ab_eval(&self.ab, JS_PICKER_MENU, &self.session, remaining())?;
+        let until = deadline.min(Instant::now() + Duration::from_secs(3));
+        let st = loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let state = ab_eval(&self.ab, JS_PICKER_MENU, &self.session, remaining())?;
+            if state.get("open").and_then(|v| v.as_bool()) == Some(true) || Instant::now() >= until {
+                break state;
+            }
+        };
         if !st.get("open").and_then(|v| v.as_bool()).unwrap_or(false) {
             let via = pick.get("via").and_then(|v| v.as_str()).unwrap_or("?");
             bail!(
@@ -3464,14 +3626,27 @@ impl Channel {
             );
         }
 
-        let outcome = match want_level {
-            Some(idx) => self.set_level(&st, idx, &remaining),
-            None => self.set_model_family(&st, model.trim(), &remaining),
-        };
+        Ok(st)
+    }
 
-        // Close the menu whether or not we succeeded, so the composer is usable.
-        let _ = ab_cmd(&self.ab, &["press", "Escape"], &self.session, remaining());
-        outcome
+    fn open_family_menu(&self, mut st: serde_json::Value, deadline: Instant,
+                        remaining: &dyn Fn() -> f64) -> Result<serde_json::Value> {
+        let has_radios = |v: &serde_json::Value| v.get("radios").and_then(|v| v.as_array())
+            .is_some_and(|v| !v.is_empty());
+        if has_radios(&st) { return Ok(st); }
+        let (Some(x), Some(y)) = (st.pointer("/familyTrigger/x").and_then(|v| v.as_i64()),
+                                  st.pointer("/familyTrigger/y").and_then(|v| v.as_i64())) else {
+            bail!("model family submenu trigger not found in the visible picker (state: {st})");
+        };
+        ab_cmd(&self.ab, &["click", &x.to_string(), &y.to_string()], &self.session, remaining())
+            .context("opening the model family submenu")?;
+        let until = deadline.min(Instant::now() + Duration::from_secs(3));
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            st = ab_eval(&self.ab, JS_PICKER_MENU, &self.session, remaining())?;
+            if has_radios(&st) { return Ok(st); }
+            if Instant::now() >= until { bail!("model family submenu did not expose radio options (state: {st})"); }
+        }
     }
 
     /// Walk the thinking-effort slider to `idx` with arrow keys.
@@ -3491,6 +3666,14 @@ impl Channel {
         let now = slider.get("now").and_then(|v| v.as_i64()).unwrap_or(-1);
         let max = slider.get("max").and_then(|v| v.as_i64()).unwrap_or(-1);
         let target = slider_target(idx, max)?;
+        if slider.get("min").and_then(|v| v.as_i64()) != Some(0) || !(0..=max).contains(&now) {
+            bail!("invalid thinking-effort slider bounds");
+        }
+        let current_label = st.get("level").and_then(|v| v.as_str()).unwrap_or("");
+        if now == target && observed_level(current_label) == Some(idx) {
+            eprintln!("model: {} (slider {}, shown as {:?})", LEVEL_ORDER[idx], target, current_label);
+            return Ok(());
+        }
         let (tx, ty) = match (
             slider.get("thumbX").and_then(|v| v.as_i64()),
             slider.get("thumbY").and_then(|v| v.as_i64()),
@@ -3525,6 +3708,9 @@ impl Channel {
                 bail!("the thinking-effort slider went away while focusing it ({way})");
             };
 
+            if !(0..=max).contains(&cur) {
+                bail!("invalid thinking-effort slider position {cur}");
+            }
             let key = if target >= cur { "ArrowRight" } else { "ArrowLeft" };
             for _ in 0..(target - cur).abs() {
                 ab_cmd(&self.ab, &["press", key], &self.session, remaining())
@@ -3548,6 +3734,10 @@ impl Channel {
             );
         }
         let shown = after.get("level").and_then(|v| v.as_str()).unwrap_or("");
+        let observed = observed_level(shown);
+        if (max == 3 && observed != Some(idx)) || observed.is_some_and(|v| v != idx) {
+            bail!("effort label {shown:?} does not verify requested {} (slider {target})", LEVEL_ORDER[idx]);
+        }
         eprintln!("model: {} (slider {}{})", LEVEL_ORDER[idx], target,
             if shown.is_empty() { String::new() } else { format!(", shown as {shown:?}") });
         Ok(())
@@ -3560,30 +3750,14 @@ impl Channel {
         want: &str,
         remaining: &dyn Fn() -> f64,
     ) -> Result<()> {
-        let empty = vec![];
-        let radios = st.get("radios").and_then(|v| v.as_array()).unwrap_or(&empty);
-        let names: Vec<String> = radios
-            .iter()
-            .filter_map(|r| r.get("text").and_then(|v| v.as_str()).map(|s| s.to_string()))
-            .collect();
-        let wl = want.to_lowercase();
-        let hit = names.iter().find(|n| n.to_lowercase() == wl).cloned().or_else(|| {
-            names.iter().find(|n| n.to_lowercase().contains(&wl)).cloned()
-        });
-        let Some(hit) = hit else {
-            bail!(
-                "{want:?} is neither a thinking-effort level ({}) nor one of the \\
-                 models this account offers ({})",
-                LEVEL_ORDER.join(", "),
-                if names.is_empty() { "none listed".to_string() } else { names.join(", ") }
-            );
-        };
-
-        let res = ab_eval(&self.ab, &js_click_radio(&hit), &self.session, remaining())?;
+        let hit = family_radio(st, want)?;
+        if radio_selected(hit) { return Ok(()); }
+        let text = hit.get("text").and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("model radio has no text"))?;
+        let res = ab_eval(&self.ab, &js_click_radio(text), &self.session, remaining())?;
         if !res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            bail!("could not select model {hit:?}");
+            bail!("could not select model {want:?}");
         }
-        eprintln!("model: {hit}");
         Ok(())
     }
 
@@ -4331,7 +4505,7 @@ mod tests {
     /// A model family name must fall through to the radio path, not be
     /// mistaken for an effort level.
     #[test]
-    fn slider_target_handles_five_and_three_step_sliders() {
+    fn slider_target_handles_five_four_and_three_step_sliders() {
         // Pro/Business: five positions, identity mapping.
         for i in 0..5 {
             assert_eq!(slider_target(i, 4).unwrap(), i as i64);
@@ -4343,9 +4517,64 @@ mod tests {
         let e = slider_target(3, 2).unwrap_err().to_string();
         assert!(e.contains("extra high") && e.contains("not offered"), "{e}");
         assert!(slider_target(4, 2).is_err());
+        // New four-position menu: Pro lives outside the slider.
+        for i in 0..4 { assert_eq!(slider_target(i, 3).unwrap(), i as i64); }
+        assert!(slider_target(4, 3).is_err());
         // Unknown shapes are refused, never guessed.
-        assert!(slider_target(0, 3).is_err());
+        assert!(slider_target(0, 5).is_err());
         assert!(slider_target(0, -1).is_err());
+    }
+
+    #[test]
+    fn family_and_effort_are_independent() {
+        assert_eq!(model_request(Some("GPT-6.2"), Some("high")).unwrap(), (Some("GPT-6.2"), Some(2)));
+        assert_eq!(model_request(Some("current"), Some("extra-high")).unwrap(), (None, Some(3)));
+        assert_eq!(model_request(Some("high"), None).unwrap(), (None, Some(2)));
+        assert_eq!(model_request(Some("Pro"), None).unwrap(), (Some("Pro"), None));
+        assert!(model_request(Some("Pro"), Some("high")).is_err());
+        assert!(model_request(Some("medium"), Some("high")).is_err());
+        assert_eq!(observed_level("High, 3 of 4."), Some(2));
+        assert_eq!(observed_level("Extra High ›"), Some(3));
+    }
+
+    #[test]
+    fn observed_level_accepts_combined_model_and_effort_labels() {
+        for (label, idx) in [
+            ("6.2\nHigh", 2),
+            ("6.2 High", 2),
+            ("GPT-6.2\r\nExtra High", 3),
+            ("GPT-6 Medium", 1),
+            ("5.6\nInstant", 0),
+            ("Latest High ›", 2),
+            ("6.2 High, 3 of 4.", 2),
+            ("High, 3 of 4.", 2),
+            ("Extra High ›", 3),
+            ("Pro", 4),
+        ] {
+            assert_eq!(observed_level(label), Some(idx), "{label:?}");
+        }
+        for label in ["6.2", "GPT-6.2", "6.20 High", "Unknown High",
+                      "6.2 Very High", "6.2 High Medium", "6.2 Pro", ""] {
+            assert_eq!(observed_level(label), None, "{label:?}");
+        }
+        assert_ne!(observed_level("6.2\nMedium"), Some(2));
+        assert_ne!(observed_level("6.2\nExtra High"), Some(2));
+    }
+
+    #[test]
+    fn family_selection_is_exact_and_checks_availability() {
+        use serde_json::json;
+        let st = json!({"radios":[
+            {"text":"GPT-6.2","label":"GPT-6.2","checked":true,"disabled":false},
+            {"text":"GPT-6","label":"GPT-6","checked":false,"disabled":false},
+            {"text":"GPT-5.6Leaving on December 23","label":"GPT-5.6","checked":false,"disabled":false},
+            {"text":"Pro","label":"Pro","checked":false,"disabled":true}
+        ]});
+        assert!(!radio_selected(family_radio(&st,"GPT-6").unwrap()));
+        assert!(radio_selected(family_radio(&st,"GPT-6.2").unwrap()));
+        assert!(family_radio(&st,"GPT-5.6").is_ok());
+        assert!(family_radio(&st,"GPT").is_err());
+        assert!(family_radio(&st,"Pro").is_err());
     }
 
     #[test]
