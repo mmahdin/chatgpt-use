@@ -10,7 +10,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     about = "Drive your ChatGPT web subscription as a coding-agent backend (no API key)."
 )]
 pub struct Cli {
-    /// Text transport: auto (Wayland for ask/run), clipboard, or chunked.
+    /// Text transport: auto (virtual for ask/run), virtual, or chunked. Never uses the system clipboard.
     #[arg(long, global = true, value_enum, default_value_t = PasteMode::Auto)]
     pub paste_mode: PasteMode,
     #[command(subcommand)]
@@ -20,7 +20,8 @@ pub struct Cli {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum PasteMode {
     Auto,
-    Clipboard,
+    #[value(alias = "clipboard")] // old spelling; now virtual, never OS clipboard
+    Virtual,
     Chunked,
 }
 
@@ -183,8 +184,9 @@ pub struct ChannelArgs {
     /// Which Chrome profile to drive: auto (default) | relay | "Profile 3".
     #[arg(long, default_value = "auto")]
     pub profile: String,
-    /// chrome-use session name. Defaults to the shared "chatgpt-web" session so
-    /// every run reuses ONE ChatGPT window; override only to get a separate tab.
+    /// chrome-use session name. Native run uses a dedicated checkpoint-bound
+    /// session by default; other commands reuse "chatgpt-web". Explicit names
+    /// reuse that tab and are locked against concurrent owners.
     #[arg(long)]
     pub session: Option<String>,
     /// File the conversation under a ChatGPT Project (empty = plain chat).
@@ -202,8 +204,8 @@ pub struct ChannelArgs {
     /// level offered by the visible composer. Default: keep current effort.
     #[arg(long, value_parser = ["instant", "medium", "high", "extra-high", "extra high"])]
     pub effort: Option<String>,
-    /// When another run is using the ChatGPT window: wait for it, or fail at
-    /// once (error kind "busy") without touching the browser.
+    /// When the requested tab or shared input is busy: wait, or fail at once
+    /// (error kind "busy") without touching that resource.
     #[arg(long, value_enum, default_value_t = BusyPolicy::Wait)]
     pub busy: BusyPolicy,
 }

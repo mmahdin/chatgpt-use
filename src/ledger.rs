@@ -33,8 +33,11 @@ fn record_to(dir: &Path, kind: &str, data: Value) -> std::io::Result<()> {
     let line = json!({ "v": 1, "ts": ts, "kind": kind, "data": data });
     let mut f = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(dir.join("ledger.jsonl"))?;
+    // Multiple agents append to the same account ledger. Do not interleave JSON lines.
+    f.lock()?;
     writeln!(f, "{line}")
 }
 

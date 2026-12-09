@@ -21,6 +21,10 @@ struct State {
     cwd: PathBuf,
     profile: String,
     browser_session: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
     project: String,
     timeout_secs: u64,
     max_steps: u32,
@@ -48,6 +52,9 @@ fn random_id() -> Result<String> {
     getrandom::fill(&mut bytes).map_err(|e| anyhow!("checkpoint entropy: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(""))
 }
+fn browser_session_for_run(explicit: Option<&str>, id: &str) -> String {
+    explicit.map(str::to_owned).unwrap_or_else(|| format!("cgu-run-{id}"))
+}
 fn valid_id(id: &str) -> bool { id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) }
 fn root() -> PathBuf { crate::ledger::ledger_dir().join("runs") }
 fn mode_name(mode: PermissionMode) -> &'static str { match mode { PermissionMode::Safe => "safe", PermissionMode::Trusted => "trusted", PermissionMode::Dangerous => "dangerous" } }
@@ -60,13 +67,14 @@ fn failed_phase(error: &anyhow::Error) -> Phase {
 impl Session {
     pub(super) fn create(args: &RunArgs, cwd: PathBuf) -> Result<Self> {
         fs::create_dir_all(root())?;
-        let dir = root().join(random_id()?);
+        let id = random_id()?;
+        let dir = root().join(&id);
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
         builder.create(&dir)?;
         let lock = private_file(&dir.join("lock"))?;
         lock.try_lock().map_err(|e| anyhow!("cannot lock run: {e}"))?;
-        let state = State { version: 1, cwd, profile: args.channel.profile.clone(), browser_session: args.channel.session.clone(), project: args.channel.project.clone(), timeout_secs: args.channel.timeout, max_steps: args.max_steps, approve: args.approve, permission: mode_name(args.permission_mode).into(), phase: Phase::New, conversation: None, anchor: None, reply: String::new(), step: 0, pending: None };
+        let state = State { version: 1, cwd, profile: args.channel.profile.clone(), browser_session: Some(browser_session_for_run(args.channel.session.as_deref(), &id)), model: args.channel.model.clone(), effort: args.channel.effort.clone(), project: args.channel.project.clone(), timeout_secs: args.channel.timeout, max_steps: args.max_steps, approve: args.approve, permission: mode_name(args.permission_mode).into(), phase: Phase::New, conversation: None, anchor: None, reply: String::new(), step: 0, pending: None };
         let session = Self { dir, state, _lock: lock };
         session.save()?;
         Ok(session)
@@ -103,9 +111,10 @@ impl Session {
     pub(super) fn reply(&self) -> &str { &self.state.reply }
     pub(super) fn step(&self) -> u32 { self.state.step }
     pub(super) fn conversation(&self) -> Option<&str> { self.state.conversation.as_deref() }
-    pub(super) fn resume_options(&self, mut opts: ChannelOptions) -> ChannelOptions {
+    pub(super) fn browser_session(&self) -> &str { self.state.browser_session.as_deref().unwrap_or("chatgpt-web") }
+    pub(super) fn channel_options(&self, mut opts: ChannelOptions) -> ChannelOptions {
         opts.profile = self.state.profile.clone(); opts.session = self.state.browser_session.clone(); opts.project = self.state.project.clone(); opts.timeout_secs = self.state.timeout_secs;
-        opts.model = None; opts.effort = None;
+        opts.model = self.state.model.clone(); opts.effort = self.state.effort.clone();
         opts
     }
     pub(super) fn verify_recovery(&self, channel: &Channel) -> Result<()> {
@@ -212,6 +221,15 @@ mod tests {
             assert_eq!(failed_phase(&err), phase);
         }
         assert_eq!(failed_phase(&anyhow!("untyped")), Phase::Uncertain);
+    }
+    #[test] fn independent_runs_get_stable_distinct_browser_names() {
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let first = browser_session_for_run(None, &a);
+        assert_eq!(first, format!("cgu-run-{a}"));
+        assert_eq!(first, browser_session_for_run(None, &a));
+        assert_ne!(first, browser_session_for_run(None, &b));
+        assert_eq!(browser_session_for_run(Some("chatgpt-web"), &a), "chatgpt-web");
     }
     #[test] fn checkpoint_ids_cannot_escape_directory() { assert!(valid_id(&"a".repeat(32))); assert!(!valid_id("../state")); assert!(!valid_id(&"g".repeat(32))); }
 }

@@ -84,8 +84,14 @@ fn load_from(dir: &Path) -> Option<Cooldown> {
 }
 
 fn note_hit_in(dir: &Path, now: u64) -> std::io::Result<Cooldown> {
-    let next = after_hit(load_from(dir), now);
     std::fs::create_dir_all(dir)?;
+    // Several tabs may report the same account throttle concurrently. Serialize
+    // the read/modify/write so a late writer cannot shorten another cooldown.
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(dir.join("throttle.lock"))?;
+    lock.lock()?;
+    let prev = load_from(dir);
+    let next = after_hit(prev, now.max(prev.map_or(0, |p| p.last_hit)));
     // Write-then-rename, so a reader never sees half a file.
     let tmp = dir.join(format!("throttle.json.{}", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec(&next)?)?;

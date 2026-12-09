@@ -51,9 +51,9 @@ pub fn run(args: &RunArgs) -> Result<()> {
     let interactive = args.interactive || (resume && session.phase() == Phase::Idle && args.task.trim().is_empty());
     if interactive && !io::stdin().is_terminal() { anyhow::bail!("interactive run requires a terminal"); }
     eprintln!("[run] checkpoint: {} (workspace {})", session.id(), session.cwd().display());
-    let opts = channel_opts_from_args(args);
+    let opts = session.channel_options(channel_opts_from_args(args));
+    eprintln!("[run] browser session: {}", session.browser_session());
     let mut channel = if resume {
-        let opts = session.resume_options(opts);
         eprintln!("[run] resuming with saved workspace, permission and browser settings");
         Channel::attach(&opts, session.conversation().ok_or_else(|| anyhow!("no saved conversation"))?)?
     } else { Channel::connect(&opts)? };
@@ -83,7 +83,7 @@ pub fn run(args: &RunArgs) -> Result<()> {
                     "" => continue,
                     "/exit" | "/quit" => break,
                     "/help" => { eprintln!("Type a follow-up task. /status shows the session id. /exit ends the session."); continue; }
-                    "/status" => { eprintln!("[run] checkpoint {} · conversation {:?} · workspace {}", session.id(), session.conversation(), session.cwd().display()); continue; }
+                    "/status" => { eprintln!("[run] checkpoint {} · browser session {} · conversation {:?} · workspace {}", session.id(), session.browser_session(), session.conversation(), session.cwd().display()); continue; }
                     _ => start_task(&mut channel, &specs, &mut session, task, &[])?,
                 }
             }
@@ -161,7 +161,7 @@ pub(crate) fn agent_loop(
     let seed = protocol::system_prompt(tool_specs, task);
     // The channel retains images for the initial logical send, including its
     // existing retry handling. Clear them before priming or any tool result,
-    // even if the seed send fails. Text-only turns can use clipboard again.
+    // even if the seed send fails. Text-only turns can use virtual paste again.
     let first_reply = channel.send(&seed);
     channel.attach_images(Vec::new());
     let mut reply_text = first_reply?;
@@ -215,7 +215,7 @@ pub(crate) fn agent_loop(
                 let observation = protocol::render_results(&results);
                 // Keep staged images alive until the logical send finishes. Clear
                 // channel image state on both success and failure; text-only turns
-                // resume the normal clipboard transport.
+                // resume the normal virtual-paste transport.
                 if !attachments.is_empty() {
                     eprintln!("[step {step}] attaching {} visual observation(s)", attachments.len());
                     channel.attach_images(attachments.iter().map(|a| a.upload_path()).collect());
