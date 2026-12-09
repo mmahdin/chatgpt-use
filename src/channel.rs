@@ -1074,6 +1074,7 @@ fn js_server_final(convo_id: &str) -> String {
       const t = textOf(m.content);
       if (!t) continue;
       return JSON.stringify({{ok: true, done: m.end_turn === true, text: t,
+                              assistant_id: typeof m.id === 'string' ? m.id : (n.id || null),
                               finish: fd.type || null, reason: fd.reason || null,
                               async_status: j.async_status === undefined ? null : j.async_status}});
     }}
@@ -2688,6 +2689,41 @@ impl Channel {
         self.convo_id.as_deref()
     }
 
+    /// Identify the actual finished reply, not just the conversation. Used by
+    /// run recovery to refuse a stale checkpoint after a manual chat turn.
+    pub(crate) fn run_anchor(&self, expected: &str) -> Result<String> {
+        let id = self.convo_id.as_ref().ok_or_else(|| anyhow!("run has no conversation id"))?;
+        let v = ab_eval(&self.ab, &js_server_final(id), &self.session, 30.0)?;
+        let done = v.get("done").and_then(|v| v.as_bool()) == Some(true);
+        let ok = v.get("ok").and_then(|v| v.as_bool()) == Some(true);
+        let text = v.get("text").and_then(|v| v.as_str()).unwrap_or_default();
+        let finish = v.get("finish").and_then(|v| v.as_str());
+        if !ok || !done || matches!(finish, Some("interrupted" | "max_tokens"))
+            || !run_reply_matches(text, expected) {
+            bail!("cannot verify the saved reply against the current conversation record");
+        }
+        v.get("assistant_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            .map(str::to_owned).ok_or_else(|| anyhow!("conversation record did not identify the reply"))
+    }
+
+    /// Recovery must not overwrite an existing (possibly unsent) browser draft.
+    pub(crate) fn verify_run_draft_empty(&self) -> Result<()> {
+        self.verify_convo(30.0)?;
+        let js = r#"(() => {
+          const all = [...document.querySelectorAll('[data-cgu-composer], #prompt-textarea, [contenteditable=true][data-composer-markdown], [contenteditable=true][data-lexical-editor=true]')]
+            .filter(e => e.getClientRects().length && !e.closest('[hidden],[aria-hidden=true],[inert]'));
+          const editors = all.filter(e => !all.some(o => o !== e && e.contains(o)));
+          const c = editors.length === 1 ? editors[0] : null;
+          const f = c?.closest('form');
+          return JSON.stringify(!!f && !(c.innerText || c.value || '').trim() &&
+            !f.querySelector('.composer-attachment-surface,[data-composer-attachments] [role=progressbar],[data-composer-attachments] [aria-busy=true]'));
+        })()"#;
+        if self.eval(js)?.as_bool() != Some(true) {
+            bail!("recovery stopped: clear the existing draft/attachments in the pinned chat first");
+        }
+        Ok(())
+    }
+
     /// Attach to an existing conversation to read its reply, without typing.
     ///
     /// Opens a plain chat (no project entry, no model change) and uses its tab
@@ -3796,6 +3832,38 @@ impl SubmitFailure {
                 )
             }
         }
+    }
+}
+
+/// DOM may omit code fences; compare complete tool envelopes structurally.
+fn run_reply_matches(record: &str, observed: &str) -> bool {
+    let clean = |s: &str| {
+        let t = strip_private_markers(s);
+        t.trim().strip_prefix("ChatGPT said:").unwrap_or(t.trim()).trim().to_owned()
+    };
+    let (a, b) = (clean(record), clean(observed));
+    if a.is_empty() || b.is_empty() { return false; }
+    if a == b { return true; }
+    match (crate::protocol::parse_reply(&a), crate::protocol::parse_reply(&b)) {
+        (crate::protocol::Reply::Tools(a), crate::protocol::Reply::Tools(b)) => {
+            !a.is_empty() && serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod run_anchor_tests {
+    use super::run_reply_matches;
+    #[test]
+    fn recovery_matches_tool_envelope_not_dom_formatting() {
+        let raw = r#"{"tool_calls":[{"id":"call_1","name":"list_dir","input":{"path":"."}}]}"#;
+        assert!(run_reply_matches(&format!("```json\n{raw}\n```"), &format!("JSON\n{raw}")));
+        assert!(!run_reply_matches(raw, &raw.replace("call_1", "call_2")));
+        assert!(!run_reply_matches(raw, &raw.replace("list_dir", "bash")));
+        assert!(run_reply_matches("4", "ChatGPT said:\n4"));
+        assert!(!run_reply_matches("", ""));
+        assert!(!run_reply_matches("done", "different"));
     }
 }
 

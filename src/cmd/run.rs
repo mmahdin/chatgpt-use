@@ -18,41 +18,130 @@ use std::path::PathBuf;
 #[path = "visual_tools.rs"]
 mod visual_tools;
 
+#[path = "run_session.rs"]
+mod run_session;
+use run_session::{Phase, Session};
+use std::io::{self, IsTerminal, Write};
+
 pub fn run(args: &RunArgs) -> Result<()> {
-    let cwd: PathBuf = match &args.cwd {
-        Some(dir) => PathBuf::from(dir),
-        None => std::env::current_dir()?,
-    };
-
-    // Reuse ask's validation before connecting to or changing the browser.
     let images = super::ask::check_images(&args.images)?;
-    let mut tool_specs = tools::builtin_specs();
-    // Only native run advertises visual observations. Review/MCP remain unchanged.
-    tool_specs.extend(visual_tools::specs());
-
-    let opts = channel_opts_from_args(args);
-    let mut channel = Channel::connect(&opts)?;
-    if !images.is_empty() {
-        eprintln!("[run] attaching {} image(s) to the initial task", images.len());
-        channel.attach_images(images);
+    let mut specs = tools::builtin_specs();
+    specs.extend(visual_tools::specs());
+    let resume = args.resume_run.is_some();
+    if !resume && args.task.trim().is_empty() && !args.interactive {
+        anyhow::bail!("provide a task, --interactive, or --resume-run ID");
     }
-
-    // Run the agent loop; the inner fn owns `channel` and always closes it.
-    // auto_approve = !args.approve  (approve flag requests interactive confirmation)
-    let result = agent_loop(
-        &mut channel,
-        &tool_specs,
-        &args.task,
-        args.max_steps,
-        !args.approve,
-        args.permission_mode,
-        &cwd,
-    );
-
+    if !images.is_empty() && args.task.trim().is_empty() {
+        anyhow::bail!("--image requires an initial task");
+    }
+    let mut session = if let Some(id) = &args.resume_run {
+        let s = Session::load(id)?;
+        if let Some(dir) = &args.cwd {
+            if PathBuf::from(dir).canonicalize()?.as_path() != s.cwd() { anyhow::bail!("--cwd differs from saved workspace"); }
+        }
+        if !args.task.trim().is_empty() && s.phase() != Phase::Idle {
+            anyhow::bail!("recover the pending task before starting a new one");
+        }
+        s
+    } else {
+        let cwd = match &args.cwd { Some(dir) => PathBuf::from(dir), None => std::env::current_dir()? }.canonicalize()?;
+        if !cwd.is_dir() { anyhow::bail!("workspace is not a directory"); }
+        Session::create(args, cwd)?
+    };
+    let interactive = args.interactive || (resume && session.phase() == Phase::Idle && args.task.trim().is_empty());
+    if interactive && !io::stdin().is_terminal() { anyhow::bail!("interactive run requires a terminal"); }
+    eprintln!("[run] checkpoint: {} (workspace {})", session.id(), session.cwd().display());
+    let opts = channel_opts_from_args(args);
+    let mut channel = if resume {
+        let opts = session.resume_options(opts);
+        eprintln!("[run] resuming with saved workspace, permission and browser settings");
+        Channel::attach(&opts, session.conversation().ok_or_else(|| anyhow!("no saved conversation"))?)?
+    } else { Channel::connect(&opts)? };
+    let result = (|| {
+        if resume { session.verify_recovery(&channel)?; }
+        match session.phase() {
+            Phase::Ready => drive_saved(&mut channel, &specs, &mut session)?,
+            Phase::Pending | Phase::NotSent => {
+                session.send_pending(&mut channel)?;
+                drive_saved(&mut channel, &specs, &mut session)?;
+            }
+            Phase::New | Phase::Idle => {
+                if !args.task.trim().is_empty() {
+                    start_task(&mut channel, &specs, &mut session, &args.task, &images)?;
+                }
+            }
+            _ => anyhow::bail!("unsafe recovery phase"),
+        }
+        if interactive {
+            eprintln!("[run] interactive mode: /exit, /status, /help. Enter sends a task.");
+            loop {
+                eprint!("\ncgu> "); io::stderr().flush()?;
+                let mut line = String::new();
+                if io::stdin().read_line(&mut line)? == 0 { break; }
+                let task = line.trim();
+                match task {
+                    "" => continue,
+                    "/exit" | "/quit" => break,
+                    "/help" => { eprintln!("Type a follow-up task. /status shows the session id. /exit ends the session."); continue; }
+                    "/status" => { eprintln!("[run] checkpoint {} · conversation {:?} · workspace {}", session.id(), session.conversation(), session.cwd().display()); continue; }
+                    _ => start_task(&mut channel, &specs, &mut session, task, &[])?,
+                }
+            }
+        }
+        Ok(())
+    })();
     channel.close();
-    // ChatGPT declared the task done — print the final answer to stdout.
-    println!("{}", result?);
-    Ok(())
+    if result.is_err() {
+        eprintln!("[run] saved checkpoint {} (phase {:?}); use --resume-run only if the checkpoint proves recovery safe", session.id(), session.phase());
+    }
+    result
+}
+
+fn start_task(channel: &mut Channel, specs: &[crate::protocol::ToolSpec], session: &mut Session, task: &str, images: &[String]) -> Result<()> {
+    let text = if session.phase() == Phase::New {
+        protocol::system_prompt(specs, task)
+    } else {
+        // A follow-up stays in the same conversation and uses the existing tool protocol.
+        // Plain answers are valid; no forced connection-check tool call.
+        format!("New user request (same workspace and tool protocol):\n\n{task}")
+    };
+    if !images.is_empty() { eprintln!("[run] attaching {} image(s) to the initial task", images.len()); }
+    session.prepare(text, images, true)?;
+    session.send_pending(channel)?;
+    drive_saved(channel, specs, session)
+}
+
+fn drive_saved(channel: &mut Channel, specs: &[crate::protocol::ToolSpec], session: &mut Session) -> Result<()> {
+    loop {
+        match protocol::parse_reply(session.reply()) {
+            Reply::Text(answer) => {
+                session.finish()?;
+                println!("{answer}");
+                return Ok(());
+            }
+            Reply::Tools(calls) => {
+                let step = session.step().saturating_add(1);
+                if step > session.max_steps() { anyhow::bail!("max-steps limit reached; no further tools executed"); }
+                session.begin_tools(step)?;
+                let mut attachments = Vec::new();
+                let results = execute_round(&calls, specs, session.cwd(), session.auto_approve(), session.permission()?, step, &mut attachments);
+                let paths: Vec<String> = attachments.iter().map(|a| a.upload_path()).collect();
+                session.prepare(protocol::render_results(&results), &paths, false)?;
+                if !paths.is_empty() { eprintln!("[step {step}] attaching {} visual observation(s)", paths.len()); }
+                session.send_pending(channel).map_err(|e| anyhow!("channel send error at step {step}: {e:#}"))?;
+            }
+        }
+    }
+}
+
+fn execute_round(calls: &[crate::protocol::ToolCall], specs: &[crate::protocol::ToolSpec], cwd: &std::path::Path, auto_approve: bool, permission: crate::cli::PermissionMode, step: u32, attachments: &mut Vec<visual_tools::Attachment>) -> Vec<crate::protocol::ToolResult> {
+    for call in calls { eprintln!("[step {step}] tool: {}", call.name); }
+    calls.iter().map(|call| {
+        if specs.iter().any(|t| t.name == call.name) {
+            if visual_tools::is_visual(&call.name) { visual_tools::execute(call, cwd, auto_approve, attachments) }
+            else { tools::execute(call, cwd, auto_approve, permission) }
+        } else { crate::protocol::ToolResult { id: call.id.clone(), ok: false, content: format!("tool '{}' is not available here", call.name) } }
+    }).collect()
 }
 
 /// Core agent loop. Seeded with the system prompt, then drives tool calls until
@@ -119,30 +208,8 @@ pub(crate) fn agent_loop(
                     return Err(anyhow!("max-steps limit ({max_steps}) reached without a final answer"));
                 }
 
-                // Print concise progress to stderr; keep stdout for the final answer only.
-                for call in &calls {
-                    eprintln!("[step {step}] tool: {}", call.name);
-                }
-
                 let mut attachments = Vec::new();
-                let results: Vec<_> = calls
-                    .iter()
-                    .map(|call| {
-                        if tool_specs.iter().any(|t| t.name == call.name) {
-                            if visual_tools::is_visual(&call.name) {
-                                visual_tools::execute(call, cwd, auto_approve, &mut attachments)
-                            } else {
-                                tools::execute(call, cwd, auto_approve, permission_mode)
-                            }
-                        } else {
-                            crate::protocol::ToolResult {
-                                id: call.id.clone(),
-                                ok: false,
-                                content: format!("tool '{}' is not available here", call.name),
-                            }
-                        }
-                    })
-                    .collect();
+                let results = execute_round(&calls, tool_specs, cwd, auto_approve, permission_mode, step, &mut attachments);
 
                 // Feed observations back to ChatGPT and get the next reply.
                 let observation = protocol::render_results(&results);
@@ -187,6 +254,20 @@ mod image_tests {
             Command::Run(args) => args,
             _ => panic!("expected run command"),
         }
+    }
+
+    #[test]
+    fn interactive_run_can_omit_initial_task() {
+        let args = parse_run(&["chatgpt-use", "run", "--interactive"]);
+        assert!(args.interactive);
+        assert!(args.task.is_empty());
+    }
+
+    #[test]
+    fn resume_run_can_omit_task() {
+        let args = parse_run(&["chatgpt-use", "run", "--resume-run", "a"]);
+        assert_eq!(args.resume_run.as_deref(), Some("a"));
+        assert!(args.task.is_empty());
     }
 
     #[test]

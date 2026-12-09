@@ -273,8 +273,15 @@ pub struct ReviewArgs {
 
 #[derive(Args, Debug)]
 pub struct RunArgs {
-    /// The task for ChatGPT to accomplish by calling local tools.
+    /// The initial task (omit only with --interactive or --resume-run).
+    #[arg(default_value = "")]
     pub task: String,
+    /// Keep the same agent conversation open for follow-up tasks.
+    #[arg(long, short = 'i')]
+    pub interactive: bool,
+    /// Recover a local run checkpoint (never re-executes an uncertain tool batch).
+    #[arg(long, value_name = "ID", conflicts_with = "images")]
+    pub resume_run: Option<String>,
     /// Images attached to the initial task message only (repeatable, max 10).
     /// PNG, JPG, JPEG, GIF, WEBP; relative to the invoking directory, not --cwd.
     #[arg(long = "image")]
