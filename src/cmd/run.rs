@@ -139,7 +139,24 @@ fn drive_saved(channel: &mut Channel, specs: &[crate::protocol::ToolSpec], sessi
             session.send_pending(channel)?;
             continue;
         }
-        match protocol::parse_reply(session.reply()) {
+        let parsed = protocol::parse_agent_reply(session.reply());
+        let reply = match parsed {
+            Ok(Reply::Text(_)) if session.repair_attempts() > 0 => {
+                Err("repair reply did not contain a complete tool-call envelope".to_owned())
+            }
+            other => other,
+        };
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(reason) => {
+                session.prepare_repair(&reason)?;
+                eprintln!("[repair {}/{}] {}; asking for corrected JSON (no tools executed)",
+                    session.repair_attempts(), protocol::MAX_TOOL_REPLY_REPAIRS, reason);
+                session.send_pending(channel)?;
+                continue;
+            }
+        };
+        match reply {
             Reply::Text(answer) => {
                 session.finish()?;
                 println!("{answer}");
@@ -205,7 +222,7 @@ pub(crate) fn agent_loop(
     // js_insert_text and protocol::parse_reply), and turn 1 now normally calls a
     // tool on its own. Keep the nudge as a genuine fallback for the occasional
     // model that still opens with prose. One shot.
-    if matches!(protocol::parse_reply(&reply_text), Reply::Text(_)) {
+    if matches!(protocol::parse_agent_reply(&reply_text), Ok(Reply::Text(_))) {
         eprintln!("[prime] no tool call on turn 1 — sending a connection-check nudge");
         // Single-line, NO code fence: a fenced ```json block gets mangled by the
         // composer's markdown handling (the model reported "the block was not
@@ -222,11 +239,30 @@ pub(crate) fn agent_loop(
     }
 
     let mut step: u32 = 0;
+    let mut repairs: u8 = 0;
 
     loop {
-        match protocol::parse_reply(&reply_text) {
+        let parsed = protocol::parse_agent_reply(&reply_text);
+        let reply = match parsed {
+            Ok(Reply::Text(_)) if repairs > 0 => Err("repair reply did not contain a complete tool-call envelope".to_owned()),
+            other => other,
+        };
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(reason) => {
+                if repairs >= protocol::MAX_TOOL_REPLY_REPAIRS {
+                    anyhow::bail!("tool-call JSON is still invalid after {repairs} repair attempts; no tools from the rejected reply were executed");
+                }
+                repairs += 1;
+                eprintln!("[repair {repairs}/{}] {reason}; asking for corrected JSON (no tools executed)", protocol::MAX_TOOL_REPLY_REPAIRS);
+                reply_text = channel.send(&protocol::tool_reply_repair_prompt(&reason))?;
+                continue;
+            }
+        };
+        match reply {
             Reply::Text(answer) => return Ok(answer),
             Reply::Tools(calls) => {
+                repairs = 0;
                 step += 1;
 
                 if step > max_steps {

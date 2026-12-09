@@ -278,11 +278,68 @@ test("virtual paste: hidden generic composer and previous message cards are igno
   assert.equal(state.pasted, 1);
   assert.equal(state.sendReady, true);
 });
+test("virtual paste: settled pasted-text card can coexist with an unsent inline fragment", () => {
+  const run = page(`<form><div contenteditable="true" role="textbox" data-composer-markdown>remaining fragment</div>
+    <div data-composer-attachments><span class="composer-attachment-surface"><span>You are the reaso...</span><span>Show in text field</span></span></div>
+    <input type="file" multiple><button data-testid="send-button">send</button></form>`);
+  assert.deepEqual(run("virtual_upload_state"), {form:true,tiles:1,pasted:1,regular:0,uploading:0,failed:0,sendReady:true,named:0});
+  assert.equal(run("composer_fingerprint").n, "remainingfragment".length);
+  assert.equal(run("tag_tool_result_upload").reason, "nonempty-draft");
+  assert.equal(run.doc.querySelectorAll(".composer-attachment-surface").length, 1);
+  assert.equal(run.doc.querySelector("[data-composer-markdown]").textContent, "remaining fragment");
+});
 test("virtual paste: missing visible editor is not an empty draft", () => {
   const run = page(`<div style="display:none"><form><div contenteditable="true" role="textbox" data-composer-markdown>stale</div></form></div>`);
   assert.equal(run("composer").composer, false);
   assert.equal(run("composer_fingerprint").n, null);
   assert.equal(run("virtual_upload_state").form, false);
+});
+
+test("tool result upload: only the current composer's text input is stamped", () => {
+  const run = page(`<form hidden><div id="prompt-textarea" contenteditable="true">old draft</div>
+    <input id="old" type="file" multiple></form>
+    <form><div contenteditable="true" role="textbox" data-composer-markdown></div>
+      <input id="images" type="file" accept="image/*" multiple>
+      <input id="text" type="file" accept="" multiple style="display:none"></form>`);
+  assert.equal(run("tag_tool_result_upload").ok, true);
+  assert.deepEqual([...run.doc.querySelectorAll("[data-cgu-tool-upload]")].map(e=>e.id), ["text"]);
+});
+test("tool result upload: preserve an existing draft and attachment", () => {
+  const run = page(`<form><div contenteditable="true" role="textbox" data-composer-markdown>user text</div>
+    <span class="composer-attachment-surface">old file</span><input type="file" multiple></form>`);
+  assert.equal(run("tag_tool_result_upload").reason, "nonempty-draft");
+  assert.equal(run.doc.querySelector("[data-composer-markdown]").textContent, "user text");
+  assert.equal(run.doc.querySelectorAll(".composer-attachment-surface").length, 1);
+  assert.equal(run.doc.querySelectorAll("[data-cgu-tool-upload]").length, 0);
+});
+test("tool result upload: reject ambiguous or image-only inputs before mutation", () => {
+  const form = inputs => page(`<form><div contenteditable="true" role="textbox" data-composer-markdown></div>${inputs}</form>`);
+  for (const inputs of ['<input type="file" multiple accept="image/*">', '<input type="file" multiple><input type="file" multiple>']) {
+    const run = form(inputs);
+    assert.equal(run("tag_tool_result_upload").reason, "no-unique-input");
+    assert.equal(run.doc.querySelectorAll("[data-cgu-tool-upload]").length, 0);
+  }
+});
+test("tool result upload: named card belongs to the visible composer", () => {
+  const run = page(`<article><span class="composer-attachment-surface" title="cgu-abcd1234.txt">previous</span></article>
+    <form hidden><div id="prompt-textarea" contenteditable="true"></div><span class="composer-attachment-surface">cgu-abcd1234.txt</span></form>
+    <form><div contenteditable="true" role="textbox" data-composer-markdown></div>
+      <span class="composer-attachment-surface"><span title="cgu-abcd1234.txt">cgu-abcd...</span></span>
+      <button data-testid="send-button">send</button></form>`);
+  const st = run("named_tool_result_state");
+  assert.equal(st.tiles, 1); assert.equal(st.named, 1); assert.equal(st.sendReady, true);
+  assert.equal(run("virtual_upload_state").named, 0);
+});
+test("tool result upload: wrong name, progress and extra tiles are observable", () => {
+  const run = page(`<form><div contenteditable="true" role="textbox" data-composer-markdown></div>
+    <span class="composer-attachment-surface">unrelated.txt</span>
+    <span class="composer-attachment-surface"><span>cgu-abcd1234.txt</span><span role="progressbar">progress</span></span>
+    <button data-testid="send-button" disabled>send</button></form>`);
+  const st = run("named_tool_result_state");
+  assert.equal(st.tiles, 2); assert.equal(st.named, 1); assert.equal(st.uploading, 1);
+  assert.equal(st.sendReady, false);
+  run.doc.querySelectorAll(".composer-attachment-surface")[1].remove();
+  assert.equal(run("named_tool_result_state").named, 0);
 });
 
 test("composer: a wrapper and its inner editor resolve to the inner one", () => {

@@ -35,6 +35,8 @@ struct State {
     anchor: Option<String>,
     reply: String,
     step: u32,
+    #[serde(default)]
+    repair_attempts: u8,
     pending: Option<Pending>,
     #[serde(default)]
     generated_assets: Vec<GeneratedAsset>,
@@ -78,7 +80,7 @@ impl Session {
         builder.create(&dir)?;
         let lock = private_file(&dir.join("lock"))?;
         lock.try_lock().map_err(|e| anyhow!("cannot lock run: {e}"))?;
-        let state = State { version: 1, cwd, profile: args.channel.profile.clone(), browser_session: Some(browser_session_for_run(args.channel.session.as_deref(), &id)), model: args.channel.model.clone(), effort: args.channel.effort.clone(), project: args.channel.project.clone(), timeout_secs: args.channel.timeout, max_steps: args.max_steps, approve: args.approve, permission: mode_name(args.permission_mode).into(), phase: Phase::New, conversation: None, anchor: None, reply: String::new(), step: 0, pending: None, generated_assets: Vec::new(), image_notice: Vec::new() };
+        let state = State { version: 1, cwd, profile: args.channel.profile.clone(), browser_session: Some(browser_session_for_run(args.channel.session.as_deref(), &id)), model: args.channel.model.clone(), effort: args.channel.effort.clone(), project: args.channel.project.clone(), timeout_secs: args.channel.timeout, max_steps: args.max_steps, approve: args.approve, permission: mode_name(args.permission_mode).into(), phase: Phase::New, conversation: None, anchor: None, reply: String::new(), step: 0, repair_attempts: 0, pending: None, generated_assets: Vec::new(), image_notice: Vec::new() };
         let session = Self { dir, state, _lock: lock };
         session.save()?;
         Ok(session)
@@ -126,6 +128,16 @@ impl Session {
     pub(super) fn permission(&self) -> Result<PermissionMode> { parse_mode(&self.state.permission) }
     pub(super) fn reply(&self) -> &str { &self.state.reply }
     pub(super) fn step(&self) -> u32 { self.state.step }
+    pub(super) fn repair_attempts(&self) -> u8 { self.state.repair_attempts }
+    pub(super) fn prepare_repair(&mut self, reason: &str) -> Result<()> {
+        if self.state.phase != Phase::Ready { bail!("repair requires a completed reply"); }
+        if self.state.repair_attempts >= crate::protocol::MAX_TOOL_REPLY_REPAIRS {
+            bail!("tool-call JSON is still invalid after {} repair attempts; no tools from the rejected reply were executed", self.state.repair_attempts);
+        }
+        self.state.repair_attempts += 1;
+        // Persist the attempt and pending message together, before sending.
+        self.prepare(crate::protocol::tool_reply_repair_prompt(reason), &[], false)
+    }
     pub(super) fn conversation(&self) -> Option<&str> { self.state.conversation.as_deref() }
     pub(super) fn browser_session(&self) -> &str { self.state.browser_session.as_deref().unwrap_or("chatgpt-web") }
     pub(super) fn channel_options(&self, mut opts: ChannelOptions) -> ChannelOptions {
@@ -141,6 +153,7 @@ impl Session {
     }
     pub(super) fn begin_tools(&mut self, step: u32) -> Result<()> {
         self.state.step = step;
+        self.state.repair_attempts = 0;
         self.state.phase = Phase::Executing;
         self.save()
     }
@@ -170,7 +183,7 @@ impl Session {
             }
             #[cfg(unix)] File::open(&base)?.sync_all()?;
         }
-        if reset_steps { self.state.step = 0; }
+        if reset_steps { self.state.step = 0; self.state.repair_attempts = 0; }
         self.state.pending = Some(Pending { text, images, image_dir });
         self.state.image_notice.clear();
         self.state.phase = Phase::Pending;
@@ -263,6 +276,39 @@ mod tests {
         assert_eq!(first, browser_session_for_run(None, &a));
         assert_ne!(first, browser_session_for_run(None, &b));
         assert_eq!(browser_session_for_run(Some("chatgpt-web"), &a), "chatgpt-web");
+    }
+    #[test] fn repair_budget_is_persisted_without_executing_tools_or_advancing_steps() {
+        let dir = std::env::temp_dir().join(format!("cgu-repair-test-{}", random_id().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        let lock = private_file(&dir.join("lock")).unwrap();
+        // An older on-disk checkpoint deliberately has no repair_attempts key.
+        let state: State = serde_json::from_value(serde_json::json!({
+            "version":1, "cwd":dir, "profile":"", "browser_session":"test",
+            "model":null,"effort":null,"project":"", "timeout_secs":120,
+            "max_steps":10,"approve":true,"permission":"safe","phase":"ready",
+            "conversation":"test", "anchor":"assistant-1", "reply":"broken reply",
+            "step":4,"pending":null
+        })).unwrap();
+        let mut session = Session { dir: dir.clone(), state, _lock: lock };
+        assert_eq!(session.repair_attempts(), 0);
+        for expected in 1..=crate::protocol::MAX_TOOL_REPLY_REPAIRS {
+            session.prepare_repair("invalid JSON").unwrap();
+            assert_eq!(session.step(), 4);
+            let persisted: State = serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
+            assert_eq!(persisted.repair_attempts, expected);
+            assert_eq!(persisted.phase, Phase::Pending);
+            assert!(persisted.pending.unwrap().text.contains("invalid JSON"));
+            // Simulate receiving another completed but malformed reply.
+            session.state.phase = Phase::Ready;
+            session.state.pending = None;
+            session.save().unwrap();
+        }
+        assert!(session.prepare_repair("invalid again").is_err());
+        assert_eq!(session.phase(), Phase::Ready);
+        session.begin_tools(5).unwrap();
+        assert_eq!(session.repair_attempts(), 0);
+        drop(session);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test] fn checkpoint_ids_cannot_escape_directory() { assert!(valid_id(&"a".repeat(32))); assert!(!valid_id("../state")); assert!(!valid_id(&"g".repeat(32))); }
 }

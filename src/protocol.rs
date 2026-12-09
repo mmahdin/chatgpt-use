@@ -176,6 +176,74 @@ pub fn parse_reply(assistant_text: &str) -> Reply {
     }
 }
 
+/// Only native agent loops use this strict boundary. A tool envelope must be
+/// the entire reply, optionally wrapped in the browser's label or JSON fence.
+/// In particular, do not scan inside a broken outer object for executable calls.
+/// A malformed envelope is distinct from a normal final answer.
+pub fn parse_agent_reply(assistant_text: &str) -> Result<Reply, String> {
+    let mut body = assistant_text.trim();
+    if let Some(rest) = body.strip_prefix("ChatGPT said:") {
+        body = rest.trim();
+    }
+    if let Some((line, rest)) = body.split_once('\n') {
+        if line.trim().eq_ignore_ascii_case("json") {
+            body = rest.trim();
+            // Some rendered code blocks expose a copy-button label.
+            if let Some((line, rest)) = body.split_once('\n') {
+                if line.trim().eq_ignore_ascii_case("copy code") {
+                    body = rest.trim();
+                }
+            }
+        } else if line.trim().eq_ignore_ascii_case("```json") || line.trim() == "```" {
+            body = rest.trim();
+            if let Some(rest) = body.strip_suffix("```") {
+                body = rest.trim();
+            }
+        }
+    }
+    // Recognize a broken canonical envelope even before it can be parsed.
+    // A valid object with tool_calls after another key is also recognized.
+    let begins_envelope = body.strip_prefix('{').is_some_and(|rest| {
+        rest.trim_start().starts_with("\"tool_calls\"")
+    });
+    let has_envelope_key = serde_json::from_str::<Value>(body).ok()
+        .is_some_and(|value| value.as_object().is_some_and(|o| o.contains_key("tool_calls")));
+    if !begins_envelope && !has_envelope_key {
+        return Ok(Reply::Text(assistant_text.to_owned()));
+    }
+    let env = serde_json::from_str::<ToolCallEnvelope>(body).map_err(|e| {
+        format!("invalid tool-call JSON or structure (line {}, column {})", e.line(), e.column())
+    })?;
+    if env.tool_calls.is_empty() {
+        return Err("tool_calls must contain at least one call".into());
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut calls = Vec::with_capacity(env.tool_calls.len());
+    for (i, raw) in env.tool_calls.into_iter().enumerate() {
+        let id = raw.id.unwrap_or_else(|| format!("call_{i}"));
+        if id.trim().is_empty() || !ids.insert(id.clone()) {
+            return Err("tool-call IDs must be nonempty and unique within the reply".into());
+        }
+        if raw.name.trim().is_empty() || (!raw.input.is_null() && !raw.input.is_object()) {
+            return Err("each tool call needs a name and an object input".into());
+        }
+        calls.push(ToolCall { id, name: raw.name, input: raw.input });
+    }
+    Ok(Reply::Tools(calls))
+}
+
+/// Repair by asking the model for a fresh complete envelope. Never guess a
+/// command by inserting missing braces or execute a partial batch.
+pub const MAX_TOOL_REPLY_REPAIRS: u8 = 2;
+
+pub fn tool_reply_repair_prompt(reason: &str) -> String {
+    format!("Controller protocol error (not a new user request): {reason}. \
+        No tools from the rejected reply were executed. Do not repeat tools from earlier successful rounds. \
+        Correct the rejected request and continue the original task. Return ONLY one complete, valid JSON \
+        tool_calls object with unique IDs, names and object inputs, without prose. \
+        Preserve the intended operation and arguments; do not invent a substitute tool call.")
+}
+
 /// Find the first balanced `{...}` in `text` that deserializes into a non-empty
 /// tool-call envelope.
 fn find_envelope(text: &str) -> Option<ToolCallEnvelope> {
@@ -409,6 +477,63 @@ I'll review it next."#;
             }
             Reply::Text(t) => panic!("expected Tools, got Text: {t:?}"),
         }
+    }
+
+    #[test]
+    fn agent_parser_accepts_complete_envelopes_in_all_transport_forms() {
+        let raw = r#"{"tool_calls":[{"id":"call_4","name":"bash","input":{"command":"echo 'a {b}'"}}]}"#;
+        let forms = [raw.to_string(), format!("JSON\n{raw}"),
+            format!("```json\n{raw}\n```"), format!("ChatGPT said:\nJSON\nCopy code\n{raw}")];
+        for form in forms {
+            match parse_agent_reply(&form).unwrap() {
+                Reply::Tools(calls) => {
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(calls[0].input["command"], "echo 'a {b}'");
+                }
+                _ => panic!("expected a complete tool envelope"),
+            }
+        }
+    }
+
+    #[test]
+    fn agent_parser_rejects_missing_call_brace_as_in_reported_bash_reply() {
+        let broken = r#"{"tool_calls":[{"id":"call_4","name":"bash","input":{"command":"echo test"}]}"#;
+        for form in [broken.to_string(), format!("```json\n{broken}\n```"), format!("JSON\n{broken}")] {
+            let err = parse_agent_reply(&form).unwrap_err();
+            assert!(err.contains("invalid tool-call JSON"));
+        }
+    }
+
+    #[test]
+    fn agent_parser_never_executes_partial_or_nested_calls() {
+        for broken in [
+            r#"{"tool_calls":[{"id":"a","name":"bash","input":{"command":"echo first"}},BROKEN]}"#,
+            r#"{"tool_calls":[{"id":"a","name":"bash","input":{"tool_calls":[{"id":"nested","name":"bash","input":{"command":"echo nested"}}]}}"#,
+            r#"{"tool_calls":[{"id":"a","name":"bash","input":{"command":"echo first"}}]} {"tool_calls":[{"id":"b","name":"bash"}]}"#,
+            r#"{"tool_calls":[{"id":"a","name":"bash","input":{}},{"id":"a","name":"bash","input":{}}]}"#,
+            r#"{"tool_calls":[]}"#,
+            r#"{"tool_calls":[{"name":"bash","input":"not an object"}]}"#,
+        ] {
+            assert!(parse_agent_reply(broken).is_err(), "accepted a broken batch: {broken}");
+        }
+    }
+
+    #[test]
+    fn agent_parser_does_not_execute_examples_in_final_prose() {
+        for text in ["Done. The tool_calls protocol uses JSON.",
+            "Example:\n```json\n{\"tool_calls\":[{\"name\":\"bash\",\"input\":{}}]}\n```",
+            "```json\n{\"ordinary\":true}\n```"] {
+            assert!(matches!(parse_agent_reply(text), Ok(Reply::Text(t)) if t == text));
+        }
+    }
+
+    #[test]
+    fn repair_prompt_requires_new_json_without_replaying_tools() {
+        let prompt = tool_reply_repair_prompt("invalid JSON at line 1");
+        assert!(prompt.contains("No tools from the rejected reply were executed"));
+        assert!(prompt.contains("Do not repeat tools from earlier successful rounds"));
+        assert!(prompt.contains("invalid JSON at line 1"));
+        assert_eq!(MAX_TOOL_REPLY_REPAIRS, 2);
     }
 
     // --- render_results ---

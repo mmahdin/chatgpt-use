@@ -6,17 +6,14 @@
 //! nothing about it, opened the page again (about 45 requests), and pushed the
 //! account further into the throttle.
 //!
-//! Two pieces, after miuuyy/codex-chatgpt-web's "stop on the first limit,
-//! let the cooldown clear" policy and its local send receipts:
+//! Only react to an actual rate-limit response:
 //!
 //! - **Cooldown.** A rate-limit hit writes `~/.chatgpt-use/throttle.json` with
 //!   an `until` time. Until then every new channel refuses before touching the
 //!   browser. Repeat hits within an hour lengthen it. Setting
 //!   `CHATGPT_USE_IGNORE_COOLDOWN=1` skips the check.
-//! - **Pace warning.** Each page load and each submitted prompt is a ledger
-//!   event. Before a new one, the last hour is counted and a warning printed
-//!   once the count nears what has tripped the throttle before. It only warns;
-//!   ChatGPT publishes no quota to enforce.
+//! Page loads and submitted prompts remain audit events; there is no local
+//! hourly threshold, count-based warning or count-based admission rule.
 //!
 //! The decisions are pure functions over plain values so they test offline.
 
@@ -29,14 +26,7 @@ const COOLDOWNS: &[u64] = &[5 * 60, 15 * 60, 30 * 60];
 /// Hits further apart than this start the escalation over.
 const REPEAT_WINDOW: u64 = 60 * 60;
 
-/// Page loads per hour before warning. About 23 full loads in one afternoon
-/// tripped the throttle on the account this was built against (see AGENTS.md).
-const DEFAULT_WARN_LOADS: u64 = 15;
-/// Submitted prompts per hour before warning.
-const DEFAULT_WARN_SENDS: u64 = 40;
-const PACE_WINDOW: u64 = 60 * 60;
-
-/// Ledger event kinds this module counts.
+/// Ledger event kinds recorded by this module.
 pub const EVENT_PAGE_LOAD: &str = "page_load";
 pub const EVENT_SEND: &str = "send";
 
@@ -133,10 +123,6 @@ fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
-fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-}
-
 fn human(secs: u64) -> String {
     if secs >= 60 {
         format!("{} min", secs.div_ceil(60))
@@ -145,62 +131,8 @@ fn human(secs: u64) -> String {
     }
 }
 
-/// Count `kind` events in ledger lines no older than `window` before `now`.
-pub fn count_recent<'a>(
-    lines: impl Iterator<Item = &'a str>,
-    kind: &str,
-    now: u64,
-    window: u64,
-) -> u64 {
-    let since = now.saturating_sub(window);
-    lines
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|v| v["kind"] == kind && v["ts"].as_u64().is_some_and(|ts| ts >= since))
-        .count() as u64
-}
-
-/// The pace warning for `count` recent `kind` events, if it is due.
-pub fn pace_warning(kind: &str, count: u64, limit: u64) -> Option<String> {
-    if limit == 0 || count < limit {
-        return None;
-    }
-    let what = if kind == EVENT_PAGE_LOAD { "ChatGPT page loads" } else { "prompts sent" };
-    Some(format!(
-        "warning: {count} {what} in the last hour on this machine — near the pace that has \
-         tripped chatgpt.com's 'Too many requests' throttle before. Consider pausing."
-    ))
-}
-
-/// The tail of the ledger: enough for an hour of events without reading a
-/// file that grows forever.
-fn ledger_tail(dir: &Path) -> String {
-    use std::io::{Read, Seek, SeekFrom};
-    const TAIL: u64 = 512 * 1024;
-    let Ok(mut f) = std::fs::File::open(dir.join("ledger.jsonl")) else {
-        return String::new();
-    };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if len > TAIL && f.seek(SeekFrom::Start(len - TAIL)).is_err() {
-        return String::new();
-    }
-    let mut buf = Vec::new();
-    let _ = f.read_to_end(&mut buf);
-    // A mid-file start lands inside a line, which simply fails to parse.
-    String::from_utf8_lossy(&buf).into_owned()
-}
-
-/// Record one `kind` event, warning first if the last hour is already busy.
+/// Record an audit event without imposing a local request-count threshold.
 pub fn note_event(kind: &str, data: serde_json::Value) {
-    let limit = if kind == EVENT_PAGE_LOAD {
-        env_u64("CHATGPT_USE_WARN_LOADS_PER_HOUR", DEFAULT_WARN_LOADS)
-    } else {
-        env_u64("CHATGPT_USE_WARN_SENDS_PER_HOUR", DEFAULT_WARN_SENDS)
-    };
-    let tail = ledger_tail(&crate::ledger::ledger_dir());
-    let count = count_recent(tail.lines(), kind, now_secs(), PACE_WINDOW);
-    if let Some(w) = pace_warning(kind, count + 1, limit) {
-        eprintln!("{w}");
-    }
     crate::ledger::record(kind, data);
 }
 
@@ -259,29 +191,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn counts_only_recent_events_of_the_kind() {
-        let lines = [
-            r#"{"v":1,"ts":100,"kind":"page_load","data":{}}"#,
-            r#"{"v":1,"ts":4000,"kind":"page_load","data":{}}"#,
-            r#"{"v":1,"ts":4100,"kind":"send","data":{}}"#,
-            r#"{"v":1,"ts":4200,"kind":"page_load","data":{}}"#,
-            "ad\":1,\"kind\":\"page_load\"}", // a torn first line from a mid-file seek
-        ];
-        assert_eq!(count_recent(lines.iter().copied(), EVENT_PAGE_LOAD, 4300, 3600), 2);
-        assert_eq!(count_recent(lines.iter().copied(), EVENT_SEND, 4300, 3600), 1);
-    }
-
-    #[test]
-    fn pace_warning_fires_at_the_limit() {
-        assert_eq!(pace_warning(EVENT_PAGE_LOAD, 14, 15), None);
-        assert!(pace_warning(EVENT_PAGE_LOAD, 15, 15).unwrap().contains("page loads"));
-        assert!(pace_warning(EVENT_SEND, 40, 40).unwrap().contains("prompts sent"));
-        assert_eq!(pace_warning(EVENT_SEND, 99, 0), None, "0 disables the warning");
-    }
-
-    #[test]
-    fn ledger_tail_reads_a_missing_file_as_empty() {
-        assert_eq!(ledger_tail(Path::new("/nonexistent/cgu")), "");
-    }
 }
