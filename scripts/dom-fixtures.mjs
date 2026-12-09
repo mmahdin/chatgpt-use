@@ -18,6 +18,14 @@ function page(html) {
   dom.window.eval(
     "Object.defineProperty(HTMLElement.prototype,'innerText',{get(){return this.textContent}})",
   );
+  // jsdom has no layout. Emulate the visible/zero-layout distinction used
+  // by the composer probe, including display:none on a generic ancestor.
+  dom.window.eval(`HTMLElement.prototype.getClientRects = function () {
+    for (let e = this; e; e = e.parentElement) {
+      if (e.hidden || getComputedStyle(e).display === 'none') return [];
+    }
+    return [{width: 10, height: 10}];
+  };`);
   // jsdom has no execCommand: record what the probe asked for, against which node.
   dom.window.eval(`document.execCommand = (cmd, ui, value) => {
     (window.__exec = window.__exec || []).push([cmd, value === undefined ? null : value]); return true; };`);
@@ -256,6 +264,27 @@ test("composer: a hidden kept page's stale editor is never chosen", () => {
   assert.equal(run("composer_fingerprint").n, 3, "the visible one's text, not the stale one's");
 });
 
+test("virtual paste: hidden generic composer and previous message cards are ignored", () => {
+  const run = page(`<div style="display:none"><form><div contenteditable="true" role="textbox" data-composer-markdown>stale</div><span class="composer-attachment-surface">old</span></form></div>
+    <div class="composer-attachment-surface">previous message</div>
+    <form><div contenteditable="true" role="textbox" data-composer-markdown id="live"></div>
+      <div data-composer-attachments><span class="composer-attachment-surface"><span>Pasted text</span></span></div>
+      <button data-testid="send-button">send</button></form>`);
+  assert.equal(run("composer").composer, true);
+  assert.equal(stamped(run)[0].id, "live");
+  assert.equal(run("composer_fingerprint").n, 0);
+  const state = run("virtual_upload_state");
+  assert.equal(state.tiles, 1);
+  assert.equal(state.pasted, 1);
+  assert.equal(state.sendReady, true);
+});
+test("virtual paste: missing visible editor is not an empty draft", () => {
+  const run = page(`<div style="display:none"><form><div contenteditable="true" role="textbox" data-composer-markdown>stale</div></form></div>`);
+  assert.equal(run("composer").composer, false);
+  assert.equal(run("composer_fingerprint").n, null);
+  assert.equal(run("virtual_upload_state").form, false);
+});
+
 test("composer: a wrapper and its inner editor resolve to the inner one", () => {
   const run = page(`<form><div id="prompt-textarea"><div contenteditable="true" data-lexical-editor="true" id="inner"></div></div></form>`);
   assert.equal(run("composer").composer, true);
@@ -421,14 +450,16 @@ test("picker menu: the Nov 2026 menu reads its 3-step slider and focuses the men
 });
 
 test("picker menu: an inert subtree's radios cannot be clicked", () => {
-  const run = page(MENU_2026_11 + `<div role="menu"><div role="menuitemradio" id="live">Latest</div></div>`);
+  const run = withLayout(page(MENU_2026_11 + `<div role="menu"><div role="menuitemradio" id="live">Latest</div></div>`));
   let clicked = [];
   for (const el of run.doc.querySelectorAll('[role="menuitemradio"]')) {
     el.addEventListener("click", () => clicked.push(el.id || "inert"));
   }
+  run("picker_menu");
   assert.equal(run("click_radio_latest").ok, true);
   assert.deepEqual(clicked, ["live"]);
   const none = page(MENU_2026_11);
+  none("picker_menu");
   assert.equal(none("click_radio_latest").ok, false);
 });
 
@@ -446,7 +477,7 @@ test("picker menu: open when the content is a plain test-id container, not role=
   assert.equal(m.open, true);
   assert.equal(m.slider.now, 2);
   assert.equal(m.slider.max, 4);
-  assert.deepEqual(JSON.parse(JSON.stringify(m.radios)), [{ text: "Latest", checked: true }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(m.radios)), [{ text: "Latest", label: "Latest", checked: true, disabled: false }]);
 });
 
 test("picker menu: the slider inside the picker wins over any other slider", () => {
@@ -457,6 +488,70 @@ test("picker menu: the slider inside the picker wins over any other slider", () 
   const m = run("picker_menu");
   assert.equal(m.open, true);
   assert.equal(m.slider.now, 1);
+});
+
+// Synthetic fixtures based on the visible Dec 2026 two-stage picker.
+// This is not a capture of the live markup: runtime verification still matters.
+test("four-stop picker exposes the family submenu trigger and effort label", () => {
+  const run = withLayout(page(`<div role="menu">
+    <button role="menuitem" aria-label="Select model" aria-haspopup="menu">High</button>
+    <div data-reasoning-slider role="menuitem">Power</div>
+    <span role="slider" aria-valuemin="0" aria-valuemax="3" aria-valuenow="2" aria-hidden="true"></span>
+    <div inert data-active="false"><div role="menuitemradio">Latest</div></div></div>`));
+  const state = run("picker_menu");
+  assert.equal(state.slider.max, 3);
+  assert.equal(state.slider.now, 2);
+  assert.equal(state.level, "High");
+  assert.ok(state.familyTrigger);
+  assert.equal(state.radios.length, 0);
+});
+
+test("family submenu reports selected and disabled choices without partial matching", () => {
+  const run = withLayout(page(`<div role="menu">
+    <div role="menuitemradio" aria-checked="true">Latest</div>
+    <div role="menuitemradio" aria-checked="false">GPT-6.2</div>
+    <div role="menuitemradio" aria-checked="false">GPT-6</div>
+    <div role="menuitemradio" aria-disabled="true">Pro</div>
+  </div>`));
+  const radios = run("picker_menu").radios;
+  assert.equal(radios.length, 4);
+  assert.equal(radios[0].checked, true);
+  assert.equal(radios[1].label, "GPT-6.2");
+  assert.equal(radios[2].label, "GPT-6");
+  assert.equal(radios[3].disabled, true);
+});
+
+const PROJECT_SORT = `<div role="menu">
+  <div role="menuitemradio" aria-checked="true">By project</div>
+  <div role="menuitemradio">In one list</div>
+  <div role="menuitemradio">Last updated</div>
+  <div role="menuitemradio">Manual order</div></div>`;
+
+test("picker menu: project sorting radios do not count as an open picker", () => {
+  const run = withLayout(page(PROJECT_SORT + PROJECT_SORT));
+  const st = run("picker_menu");
+  assert.equal(st.open, false);
+  assert.equal(st.radios.length, 0);
+  assert.equal(st.slider, null);
+});
+
+test("picker menu: project radios cannot block the effort submenu", () => {
+  const run = withLayout(page(PROJECT_SORT + MENU_2026_11.replace('>Power</div>', '>Power</div><button role="menuitem" aria-label="Select model">Instant</button>')));
+  const st = run("picker_menu");
+  assert.equal(st.open, true);
+  assert.equal(st.radios.length, 0);
+  assert.equal(st.slider.max, 2);
+  assert.ok(st.familyTrigger);
+});
+
+test("picker menu: the visible family portal excludes sorting and stale radios", () => {
+  const run = withLayout(page(PROJECT_SORT + `<div role="menu" aria-hidden="true"><div role="menuitemradio">Latest</div></div>
+    <div role="menu"><div role="menuitemradio" id="latest" aria-checked="true">Latest</div>
+    <div role="menuitemradio">GPT-6.2</div><div role="menuitemradio">GPT-6</div></div>`));
+  const st = run("picker_menu");
+  assert.deepEqual(Array.from(st.radios, r => r.label), ["Latest", "GPT-6.2", "GPT-6"]);
+  assert.equal(run.doc.querySelectorAll('[data-cgu-family-option]').length, 3);
+  assert.equal(run("click_radio_latest").ok, true);
 });
 
 test("picker menu: closed when nothing is open", () => {

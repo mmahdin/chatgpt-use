@@ -1,6 +1,6 @@
 //! Durable native-run checkpoints. A crash while a tool may be executing or a
 //! message may have been submitted is deliberately NOT automatically replayable.
-use crate::channel::{channel_error, Channel, ChannelOptions, Submitted};
+use crate::channel::{channel_error, Channel, ChannelOptions, GeneratedAsset, Submitted};
 use crate::cli::{PermissionMode, RunArgs};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,10 @@ struct State {
     reply: String,
     step: u32,
     pending: Option<Pending>,
+    #[serde(default)]
+    generated_assets: Vec<GeneratedAsset>,
+    #[serde(default)]
+    image_notice: Vec<GeneratedAsset>,
 }
 
 pub(super) struct Session { dir: PathBuf, state: State, _lock: File }
@@ -74,7 +78,7 @@ impl Session {
         builder.create(&dir)?;
         let lock = private_file(&dir.join("lock"))?;
         lock.try_lock().map_err(|e| anyhow!("cannot lock run: {e}"))?;
-        let state = State { version: 1, cwd, profile: args.channel.profile.clone(), browser_session: Some(browser_session_for_run(args.channel.session.as_deref(), &id)), model: args.channel.model.clone(), effort: args.channel.effort.clone(), project: args.channel.project.clone(), timeout_secs: args.channel.timeout, max_steps: args.max_steps, approve: args.approve, permission: mode_name(args.permission_mode).into(), phase: Phase::New, conversation: None, anchor: None, reply: String::new(), step: 0, pending: None };
+        let state = State { version: 1, cwd, profile: args.channel.profile.clone(), browser_session: Some(browser_session_for_run(args.channel.session.as_deref(), &id)), model: args.channel.model.clone(), effort: args.channel.effort.clone(), project: args.channel.project.clone(), timeout_secs: args.channel.timeout, max_steps: args.max_steps, approve: args.approve, permission: mode_name(args.permission_mode).into(), phase: Phase::New, conversation: None, anchor: None, reply: String::new(), step: 0, pending: None, generated_assets: Vec::new(), image_notice: Vec::new() };
         let session = Self { dir, state, _lock: lock };
         session.save()?;
         Ok(session)
@@ -105,6 +109,18 @@ impl Session {
     pub(super) fn id(&self) -> &str { self.dir.file_name().and_then(|s| s.to_str()).expect("generated id") }
     pub(super) fn phase(&self) -> Phase { self.state.phase }
     pub(super) fn cwd(&self) -> &Path { &self.state.cwd }
+    pub(super) fn checkpoint_dir(&self) -> &Path { &self.dir }
+    pub(super) fn image_notice(&self) -> &[GeneratedAsset] { &self.state.image_notice }
+    pub(super) fn saved_asset(&self, id: &str) -> Result<(PathBuf, &GeneratedAsset)> {
+        if id.len()!=64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) { bail!("invalid generated image id"); }
+        let asset=self.state.generated_assets.iter().find(|a| a.id==id).ok_or_else(||anyhow!("unknown generated image id in this run"))?;
+        if asset.sha256!=id || !matches!(asset.format.as_str(),"png"|"jpg"|"webp") || asset.filename!=format!("{id}.{}",asset.format) {bail!("invalid generated image metadata");}
+        let dir=self.dir.canonicalize()?.join("generated");
+        if dir.canonicalize()?!=dir {bail!("generated image directory changed");}
+        let path=dir.join(&asset.filename);
+        if !fs::symlink_metadata(&path)?.file_type().is_file() {bail!("generated image file is missing or unsafe");}
+        Ok((path,asset))
+    }
     pub(super) fn max_steps(&self) -> u32 { self.state.max_steps }
     pub(super) fn auto_approve(&self) -> bool { !self.state.approve }
     pub(super) fn permission(&self) -> Result<PermissionMode> { parse_mode(&self.state.permission) }
@@ -156,6 +172,7 @@ impl Session {
         }
         if reset_steps { self.state.step = 0; }
         self.state.pending = Some(Pending { text, images, image_dir });
+        self.state.image_notice.clear();
         self.state.phase = Phase::Pending;
         self.save()
     }
@@ -183,9 +200,25 @@ impl Session {
             Ok(reply) => {
                 // The record may lag or differ from the DOM. Normal operation
                 // can proceed, but recovery is disabled without an exact anchor.
-                let anchor = channel.run_anchor(&reply).ok();
-                if anchor.is_none() { eprintln!("[run] reply identity unavailable; crash recovery for this boundary is disabled"); }
-                self.state.anchor = anchor;
+                let assets = channel.take_generated_reply();
+                if assets.is_empty() {
+                    let anchor = channel.run_anchor(&reply).ok();
+                    if anchor.is_none() { eprintln!("[run] reply identity unavailable; crash recovery for this boundary is disabled"); }
+                    self.state.anchor = anchor;
+                    self.state.image_notice.clear();
+                } else {
+                    // The file bytes are already durable. The text-record anchor
+                    // cannot prove an image-only reply; never resume this boundary
+                    // automatically. A subsequent verified text reply restores it.
+                    self.state.anchor = None;
+                    for asset in &assets {
+                        if !self.state.generated_assets.iter().any(|a| a.id==asset.id) {
+                            self.state.generated_assets.push(asset.clone());
+                        }
+                    }
+                    self.state.image_notice = assets;
+                    eprintln!("[image] stored generated asset metadata in checkpoint; continuing in the same chat");
+                }
                 self.state.reply = reply;
                 self.state.pending = None;
                 self.state.phase = Phase::Ready;

@@ -18,6 +18,9 @@ use std::path::PathBuf;
 #[path = "visual_tools.rs"]
 mod visual_tools;
 
+#[path = "native_asset_tools.rs"]
+mod native_asset_tools;
+
 #[path = "run_session.rs"]
 mod run_session;
 use run_session::{Phase, Session};
@@ -48,6 +51,7 @@ pub fn run(args: &RunArgs) -> Result<()> {
         if !cwd.is_dir() { anyhow::bail!("workspace is not a directory"); }
         Session::create(args, cwd)?
     };
+    if native_asset_tools::available(session.permission()?) { specs.push(native_asset_tools::spec()); }
     let interactive = args.interactive || (resume && session.phase() == Phase::Idle && args.task.trim().is_empty());
     if interactive && !io::stdin().is_terminal() { anyhow::bail!("interactive run requires a terminal"); }
     eprintln!("[run] checkpoint: {} (workspace {})", session.id(), session.cwd().display());
@@ -58,6 +62,7 @@ pub fn run(args: &RunArgs) -> Result<()> {
         Channel::attach(&opts, session.conversation().ok_or_else(|| anyhow!("no saved conversation"))?)?
     } else { Channel::connect(&opts)? };
     let result = (|| {
+        channel.enable_native_images(session.checkpoint_dir())?;
         if resume { session.verify_recovery(&channel)?; }
         match session.phase() {
             Phase::Ready => drive_saved(&mut channel, &specs, &mut session)?,
@@ -98,13 +103,14 @@ pub fn run(args: &RunArgs) -> Result<()> {
 }
 
 fn start_task(channel: &mut Channel, specs: &[crate::protocol::ToolSpec], session: &mut Session, task: &str, images: &[String]) -> Result<()> {
-    let text = if session.phase() == Phase::New {
+    let mut text = if session.phase() == Phase::New {
         protocol::system_prompt(specs, task)
     } else {
         // A follow-up stays in the same conversation and uses the existing tool protocol.
         // Plain answers are valid; no forced connection-check tool call.
         format!("New user request (same workspace and tool protocol):\n\n{task}")
     };
+    text.push_str("\n\nImage workflow: when the user requests a new or edited image asset, you may use ChatGPT's native image generation as its own response (no local-tool JSON in that response). The controller will collect the new image bytes and send an asset receipt. Wait for that receipt before trying to use an image on disk. If save_generated_image is available, use it with the receipt id and an appropriate unused workspace path, then continue the original coding task. For ordinary tasks keep using the normal tool protocol. Never regenerate just because the controller acknowledges the image.");
     if !images.is_empty() { eprintln!("[run] attaching {} image(s) to the initial task", images.len()); }
     session.prepare(text, images, true)?;
     session.send_pending(channel)?;
@@ -113,6 +119,26 @@ fn start_task(channel: &mut Channel, specs: &[crate::protocol::ToolSpec], sessio
 
 fn drive_saved(channel: &mut Channel, specs: &[crate::protocol::ToolSpec], session: &mut Session) -> Result<()> {
     loop {
+        if !session.image_notice().is_empty() {
+            let step=session.step().saturating_add(1);
+            if step>session.max_steps() {anyhow::bail!("image files saved, but max-steps reached before continuation");}
+            let files: Vec<_>=session.image_notice().iter().map(|asset|serde_json::json!({
+                "id":asset.id,"filename":asset.filename,"bytes":asset.bytes,"format":asset.format,
+                "width":asset.width,"height":asset.height,"sha256":asset.sha256,
+                "local_path":session.checkpoint_dir().join("generated").join(&asset.filename)
+            })).collect();
+            let receipt=serde_json::to_string_pretty(&files)?;
+            let instructions=if native_asset_tools::available(session.permission()?) {
+                "If the original user task needs a project file, use save_generated_image with the exact id and a suitable unused workspace-relative path; then integrate and verify it. If no project change is requested, report the completed image and its saved path. Do not generate again unless the user specifically asked for another image."
+            } else {
+                "The image files are stored in the private checkpoint; this mode cannot install them into the workspace. Report the result and do not try to bypass that restriction or regenerate."
+            };
+            let message=format!("Controller result (not a new user request): the native image turn completed and these image files were saved and SHA-256 verified.\n{receipt}\n{instructions}\nContinue the original task using the existing tool protocol. Return a plain final answer only when the original task is complete.");
+            session.begin_tools(step)?;
+            session.prepare(message,&[],false)?;
+            session.send_pending(channel)?;
+            continue;
+        }
         match protocol::parse_reply(session.reply()) {
             Reply::Text(answer) => {
                 session.finish()?;
@@ -124,7 +150,7 @@ fn drive_saved(channel: &mut Channel, specs: &[crate::protocol::ToolSpec], sessi
                 if step > session.max_steps() { anyhow::bail!("max-steps limit reached; no further tools executed"); }
                 session.begin_tools(step)?;
                 let mut attachments = Vec::new();
-                let results = execute_round(&calls, specs, session.cwd(), session.auto_approve(), session.permission()?, step, &mut attachments);
+                let results = execute_round(&calls, specs, session.cwd(), session.auto_approve(), session.permission()?, step, &mut attachments, Some(session));
                 let paths: Vec<String> = attachments.iter().map(|a| a.upload_path()).collect();
                 session.prepare(protocol::render_results(&results), &paths, false)?;
                 if !paths.is_empty() { eprintln!("[step {step}] attaching {} visual observation(s)", paths.len()); }
@@ -134,12 +160,14 @@ fn drive_saved(channel: &mut Channel, specs: &[crate::protocol::ToolSpec], sessi
     }
 }
 
-fn execute_round(calls: &[crate::protocol::ToolCall], specs: &[crate::protocol::ToolSpec], cwd: &std::path::Path, auto_approve: bool, permission: crate::cli::PermissionMode, step: u32, attachments: &mut Vec<visual_tools::Attachment>) -> Vec<crate::protocol::ToolResult> {
+fn execute_round(calls: &[crate::protocol::ToolCall], specs: &[crate::protocol::ToolSpec], cwd: &std::path::Path, auto_approve: bool, permission: crate::cli::PermissionMode, step: u32, attachments: &mut Vec<visual_tools::Attachment>, session: Option<&Session>) -> Vec<crate::protocol::ToolResult> {
     for call in calls { eprintln!("[step {step}] tool: {}", call.name); }
     calls.iter().map(|call| {
         if specs.iter().any(|t| t.name == call.name) {
             if visual_tools::is_visual(&call.name) { visual_tools::execute(call, cwd, auto_approve, attachments) }
-            else { tools::execute(call, cwd, auto_approve, permission) }
+            else if call.name=="save_generated_image" {
+                match session {Some(s)=>native_asset_tools::execute(call,s),None=>crate::protocol::ToolResult{id:call.id.clone(),ok:false,content:"native image store is not available in this mode".into()}}
+            } else { tools::execute(call, cwd, auto_approve, permission) }
         } else { crate::protocol::ToolResult { id: call.id.clone(), ok: false, content: format!("tool '{}' is not available here", call.name) } }
     }).collect()
 }
@@ -209,7 +237,7 @@ pub(crate) fn agent_loop(
                 }
 
                 let mut attachments = Vec::new();
-                let results = execute_round(&calls, tool_specs, cwd, auto_approve, permission_mode, step, &mut attachments);
+                let results = execute_round(&calls, tool_specs, cwd, auto_approve, permission_mode, step, &mut attachments, None);
 
                 // Feed observations back to ChatGPT and get the next reply.
                 let observation = protocol::render_results(&results);

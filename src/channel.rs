@@ -23,6 +23,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[path = "channel/native_image.rs"]
+mod native_image;
+pub(crate) use native_image::GeneratedAsset;
+
 // A process-wide CLI choice; no environment variable is passed to child tools.
 use crate::cli::PasteMode;
 static PASTE_MODE: std::sync::OnceLock<PasteMode> = std::sync::OnceLock::new();
@@ -752,6 +756,7 @@ const JS_COMPOSER: &str = concat!(
 const JS_STATE: &str = concat!(
     "(() => {",
     js_turn_helpers!(),
+    include_str!("channel/native_image_probe.js"),
     r#"
   const stop = !!document.querySelector(
     'button[data-testid="stop-button"], button[data-testid="composer-stop-button"], button[aria-label*="Stop" i]'
@@ -790,10 +795,16 @@ const JS_STATE: &str = concat!(
     limited: "#,
     js_rate_limit_re!(),
     r#".test(dlg),
-    atext: __cguReplyText()
+    atext: __cguReplyText(),
+    image_reply: __cguImagePublicState()
   });
 })()"#
 );
+
+fn js_native_fetch(request: &serde_json::Value) -> String {
+    format!("(async()=>{{const req={request};\n{}\n{}\n{}\n}})()", js_turn_helpers!(),
+        include_str!("channel/native_image_probe.js"), include_str!("channel/native_image_fetch.js"))
+}
 
 // JS: scrape the full innerText of the last assistant message.
 const JS_LAST_ASSISTANT: &str = concat!(
@@ -1730,6 +1741,9 @@ pub struct Channel {
     /// Image files uploaded into the composer with the next message (see
     /// `upload_images`).
     images: Vec<String>,
+    // Native `run` opts in to collecting generated image replies.
+    native_image_dir: Option<PathBuf>,
+    generated_reply: Vec<GeneratedAsset>,
     /// Explicit selection to revalidate before a send; another tab may have
     /// changed the account's default since this channel was connected.
     requested_model: Option<String>,
@@ -1937,6 +1951,8 @@ impl Channel {
             receipt: opts.receipt.clone(),
             connector: None,
             images: Vec::new(),
+            native_image_dir: None,
+            generated_reply: Vec::new(),
             requested_model: opts.model.clone().filter(|m| !keeps_current_model(m)),
             requested_effort: opts.effort.clone(),
             busy_fail: opts.busy_fail,
@@ -2032,6 +2048,17 @@ impl Channel {
     /// by default; mentioning it is how a message opts in.
     pub fn use_connector(&mut self, name: &str) {
         self.connector = Some(name.to_string()).filter(|n| !n.trim().is_empty());
+    }
+
+    /// Native run checkpoints own the image files; other channel callers keep
+    /// their original text-only reply interface.
+    pub(crate) fn enable_native_images(&mut self, checkpoint: &std::path::Path) -> Result<()> {
+        self.native_image_dir = Some(native_image::asset_dir(&checkpoint.canonicalize()?)?);
+        Ok(())
+    }
+
+    pub(crate) fn take_generated_reply(&mut self) -> Vec<GeneratedAsset> {
+        std::mem::take(&mut self.generated_reply)
     }
 
     /// Upload these image files (absolute paths) as attachments of every
@@ -2882,6 +2909,7 @@ impl Channel {
     /// ChatGPT, so a caller knows if retrying could post it twice.
     pub fn send_with(&mut self, message: &str, sopts: &SendOptions) -> Result<String> {
         self.submitted = false;
+        self.generated_reply.clear();
         let result = self.send_turn(message, sopts);
         result.map_err(|e| classify(e, self.submitted))
     }
@@ -2928,7 +2956,11 @@ impl Channel {
 
         // Snapshot rendered user turns: a rise in this count is our submit
         // receipt (see `user_turn_rose`).
-        let mut baseline_users = self.user_turns(remaining_secs()).unwrap_or_default();
+        let initial_users = self.user_turns(remaining_secs());
+        if self.native_image_dir.is_some() && initial_users.is_none() {
+            bail!("cannot establish the user-turn baseline before sending");
+        }
+        let mut baseline_users = initial_users.unwrap_or_default();
 
         // Snapshot the current number of assistant messages so we can detect
         // when a NEW one arrives.
@@ -2985,7 +3017,11 @@ impl Channel {
 
             // Re-baseline against the reattached page, and skip the resend
             // entirely if the message turns out to be in flight already.
-            let users_now = self.user_turns(remaining_secs()).unwrap_or_default();
+            let reattached_users = self.user_turns(remaining_secs());
+            if self.native_image_dir.is_some() && reattached_users.is_none() {
+                bail!("cannot establish the user-turn baseline after reconnect");
+            }
+            let users_now = reattached_users.unwrap_or_default();
             if self.convo_id.is_some() && user_turn_rose(&baseline_users, &users_now) {
                 eprintln!("the message had already been submitted; observing that turn");
             } else {
@@ -3050,10 +3086,15 @@ impl Channel {
         // elapsed-time progress line to stderr (~every 5s) so the wait is visible.
         let started = Instant::now();
         let mut last_beat: u64 = 0;
+        let mut image_watch = native_image::Watch::default();
         eprintln!("[   0.0s] submitted; waiting for reply");
 
         loop {
             if Instant::now() >= deadline {
+                if image_watch.has_image_hint() {
+                    return Err(ChannelError::new(ErrorKind::Incomplete,
+                        "image reply did not settle or could not be tied to the submitted turn; inspect the original conversation, do not regenerate automatically").into());
+                }
                 // Before giving up, ask the server. The DOM going quiet is an
                 // inference; `end_turn` is not. Live this session: a turn that
                 // timed out here at 240s had in fact completed — the page had
@@ -3146,6 +3187,7 @@ impl Channel {
                 // The generation is still running server-side; only our view of
                 // it was lost. Reattach and keep observing.
                 (Some(_), _) => {
+                    image_watch.reset_stability();
                     lost_polls += 1;
                     if lost_polls >= LOST_POLLS_BEFORE_REATTACH {
                         self.reopen_pinned(remaining_secs())
@@ -3175,7 +3217,7 @@ impl Channel {
 
             let st = match read {
                 Ok(v) if v.is_object() => v,
-                _ => continue,
+                _ => { image_watch.reset_stability(); continue; },
             };
 
             if st.get("limited").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -3216,10 +3258,13 @@ impl Channel {
                 // Dismiss the dialog so the page is usable if it does recover.
                 let _ = ab_eval(&self.ab, JS_DISMISS_DIALOG, &self.session, remaining_secs());
                 nap(backoff);
-                if let Some(text) = self.server_verdict(remaining_secs().min(30.0))? {
-                    if !text.trim().is_empty() {
-                        eprintln!("the turn completed despite the throttle; taking it from the record");
-                        return self.finish_turn(text, remaining_secs());
+                image_watch.reset_stability();
+                if self.native_image_dir.is_none() {
+                    if let Some(text) = self.server_verdict(remaining_secs().min(30.0))? {
+                        if !text.trim().is_empty() {
+                            eprintln!("the turn completed despite the throttle; taking it from the record");
+                            return self.finish_turn(text, remaining_secs());
+                        }
                     }
                 }
                 continue;
@@ -3238,6 +3283,32 @@ impl Channel {
                 .unwrap_or("")
                 .to_string();
 
+            // The redesigned image card may be outside the assistant text
+            // node. Do not let the record's text or a UI heading end that turn.
+            if let Some(dir) = self.native_image_dir.clone() {
+                match image_watch.observe(&st, &baseline_users, stop || tool_active, &atext)? {
+                    native_image::Poll::Ready => {
+                        eprintln!("[image] stable generated image reply; downloading file bytes");
+                        if self.convo_id.is_none() {
+                            self.convo_id = self.current_convo_id(remaining_secs());
+                        }
+                        self.generated_reply = native_image::collect(self, &image_watch, &dir, remaining_secs())?;
+                        return self.finish_turn("[native image reply collected]".into(), remaining_secs());
+                    }
+                    native_image::Poll::Wait => {
+                        idle_count = 0;
+                        stable_polls = 0;
+                        let elapsed = started.elapsed().as_secs();
+                        if elapsed >= last_beat + 5 {
+                            eprintln!("[{elapsed:5}.0s] waiting for reply content / image to settle");
+                            last_beat = elapsed;
+                        }
+                        continue;
+                    }
+                    native_image::Poll::Text => {}
+                }
+            }
+
             // Throttled heartbeat (~every 5s). Logs msg count + reply length so a
             // hang is diagnosable from the log alone (e.g. msgs=0 → no assistant
             // node yet; len frozen → settling; len climbing → still streaming).
@@ -3245,7 +3316,8 @@ impl Channel {
             // 20s) and it ends the wait the moment the server says the turn
             // closed, instead of waiting out the settle heuristics.
             polls += 1;
-            if polls.is_multiple_of(SERVER_CHECK_EVERY) && self.convo_id.is_some() {
+            if polls.is_multiple_of(SERVER_CHECK_EVERY) && self.convo_id.is_some()
+                && (self.native_image_dir.is_none() || !(stop || tool_active)) {
                 if let Some(text) = self.server_verdict(remaining_secs().min(30.0))? {
                     if !text.trim().is_empty() {
                         eprintln!(
